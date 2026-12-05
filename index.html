@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>meta-unkernel: core-image-minimal in your browser</title>
+<link rel="stylesheet" href="xterm/xterm.css">
+<script src="xterm/xterm.js"></script>
+<script src="xterm/addon-fit.js"></script>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b1020; color: #cfd6e6; font: 14px system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  header { padding: 10px 16px; }
+  header a { color: #7fb8ff; }
+  #term { flex: 1; padding: 0 8px 8px; min-height: 0; }
+</style>
+</head>
+<body>
+<header>
+  <b>core-image-minimal</b>, built by <a href="https://github.com/thomas-roos/meta-unkernel">meta-unkernel</a>
+  with <code>MACHINE = "unkernel"</code>, booting on <a href="https://unkernel.dev">unkernel</a>
+  (Linux compiled to WebAssembly). Everything runs in this tab. <span id="status"></span>
+</header>
+<div id="term"></div>
+<script type="module">
+import { createKernel } from "./unkernel/web.mjs";
+const { Terminal } = window, { FitAddon } = window.FitAddon;
+// The image: ?image=<url>, default next to the page (scripts/publish-pages.sh puts it there).
+const image = new URLSearchParams(location.search).get("image") || "core-image-minimal-unkernel.rootfs.ext4";
+
+const status = document.getElementById("status");
+const term = new Terminal({ convertEol: false, fontSize: 14, theme: { background: "#0b1020" } });
+const fit = new FitAddon();
+term.loadAddon(fit);
+term.open(document.getElementById("term"));
+fit.fit();
+status.textContent = "Loading the kernel (13 MB)...";
+const t0 = performance.now(), dec = new TextDecoder();
+let prompt = false;
+// ponytail: one CPU and no network; SMP needs cross-origin isolation (coi-serviceworker on Pages).
+let vm;  // onOutput may run before createKernel() returns
+vm = await createKernel({
+  distro: image,
+  consoleSize: { cols: term.cols, rows: term.rows },
+  onOutput: (bytes) => {
+    term.write(bytes);
+    if (!prompt && dec.decode(bytes).includes("$ ")) {
+      prompt = true;
+      status.textContent = `Booted to a shell in ${((performance.now() - t0) / 1000).toFixed(1)} s.`;
+      // Show where the user space comes from: Yocto (the kernel is unkernel's).
+      vm?.write("cat /etc/os-release /usr/lib/kw-image\n");
+    }
+  },
+});
+status.textContent = "Booting...";
+term.onData((d) => vm.write(d));
+addEventListener("resize", () => { fit.fit(); vm.resize(term.cols, term.rows); });
+vm.exited.then(({ kind }) => { status.textContent = `The machine stopped (${kind}). Reload to boot again.`; });
+term.focus();
+</script>
+</body>
+</html>
