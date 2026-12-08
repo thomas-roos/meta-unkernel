@@ -4,6 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>meta-unkernel: core-image-minimal in your browser</title>
+<!-- Reloads the page once under a service worker that adds COOP/COEP, so
+     SharedArrayBuffer (more than one CPU) works on any static server. -->
+<script src="coi-serviceworker.min.js"></script>
 <link rel="stylesheet" href="xterm/xterm.css">
 <script src="xterm/xterm.js"></script>
 <script src="xterm/addon-fit.js"></script>
@@ -13,6 +16,10 @@
   header { padding: 10px 16px; }
   header a { color: #7fb8ff; }
   #term { flex: 1; padding: 0 8px 8px; min-height: 0; }
+  #opts { padding: 0 16px 12px; display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: center; }
+  #opts input[type=number] { width: 4em; }
+  #opts input[type=text] { width: 9em; }
+  #opts button { font: inherit; }
 </style>
 </head>
 <body>
@@ -21,42 +28,182 @@
   with <code>MACHINE = "unkernel"</code>, booting on <a href="https://unkernel.dev">unkernel</a>
   (Linux compiled to WebAssembly). Everything runs in this tab. <span id="status"></span>
 </header>
+<form id="opts">
+  <label>CPUs <input type="number" name="cpus" min="1" max="16"></label>
+  <label><input type="checkbox" name="persist" checked> Keep changes in this browser</label>
+  <label><input type="checkbox" name="reset"> Start from an empty disk</label>
+  <span id="share">
+    <button type="button" id="pick">Share a folder...</button> <span id="picked"></span>
+    at <input type="text" name="mnt" value="/mnt/host">
+    <label><input type="checkbox" name="ro"> read-only</label>
+  </span>
+  <button type="submit"><b>Boot</b></button>
+</form>
 <div id="term"></div>
 <script type="module">
-import { createKernel } from "./unkernel/web.mjs";
+import { createKernel, resetDataDisk } from "./unkernel/web.mjs";
 const { Terminal } = window, { FitAddon } = window.FitAddon;
+const params = new URLSearchParams(location.search);
 // The image: ?image=<url>, default next to the page (scripts/publish-pages.sh puts it there).
-const image = new URLSearchParams(location.search).get("image") || "core-image-minimal-unkernel.rootfs.ext4";
+const image = params.get("image") || "core-image-minimal-unkernel.rootfs.erofs";
+const status = document.getElementById("status"), form = document.getElementById("opts");
 
-const status = document.getElementById("status");
-const term = new Terminal({ convertEol: false, fontSize: 14, theme: { background: "#0b1020" } });
-const fit = new FitAddon();
-term.loadAddon(fit);
-term.open(document.getElementById("term"));
-fit.fit();
-status.textContent = "Loading the kernel (13 MB)...";
-const t0 = performance.now(), dec = new TextDecoder();
-let prompt = false;
-// ponytail: one CPU and no network; SMP needs cross-origin isolation (coi-serviceworker on Pages).
-let vm;  // onOutput may run before createKernel() returns
-vm = await createKernel({
-  distro: image,
-  consoleSize: { cols: term.cols, rows: term.rows },
-  onOutput: (bytes) => {
-    term.write(bytes);
-    if (!prompt && dec.decode(bytes).includes("$ ")) {
-      prompt = true;
-      status.textContent = `Booted to a shell in ${((performance.now() - t0) / 1000).toFixed(1)} s.`;
-      // Show where the user space comes from: Yocto (the kernel is unkernel's).
-      vm?.write("cat /etc/os-release /usr/lib/kw-image\n");
-    }
-  },
-});
-status.textContent = "Booting...";
-term.onData((d) => vm.write(d));
-addEventListener("resize", () => { fit.fit(); vm.resize(term.cols, term.rows); });
-vm.exited.then(({ kind }) => { status.textContent = `The machine stopped (${kind}). Reload to boot again.`; });
-term.focus();
+// Options, preset from the URL: ?cpus=N, ?persist=0, ?reset=1.
+// CPUs: all host threads (the kernel's NR_CPUS caps at 16) when the page is
+// cross-origin isolated, else one. More than one runs the kernel in a worker
+// (a CPU waiting for another may not block the page).
+form.cpus.value = Number(params.get("cpus")) ||
+  (self.crossOriginIsolated ? Math.min(navigator.hardwareConcurrency || 1, 16) : 1);
+form.persist.checked = params.get("persist") !== "0";
+form.reset.checked = params.get("reset") === "1";
+
+// A host folder (Chromium's File System Access API), served to the guest over 9p.
+let folder = null;
+if (!window.showDirectoryPicker) document.getElementById("share").hidden = true;
+document.getElementById("pick").onclick = async () => {
+  folder = await showDirectoryPicker({ mode: form.ro.checked ? "read" : "readwrite" }).catch(() => folder);
+  document.getElementById("picked").textContent = folder ? folder.name : "";
+};
+
+form.onsubmit = (e) => { e.preventDefault(); form.hidden = true; boot(); };
+
+// errno for the File System Access API's DOMExceptions (others: EIO).
+const ERRNO = { NotFoundError: "ENOENT", TypeMismatchError: "ENOTDIR", InvalidModificationError: "ENOTEMPTY",
+  NotAllowedError: "EACCES", SecurityError: "EACCES", NoModificationAllowedError: "EBUSY", QuotaExceededError: "ENOSPC" };
+const fail = (code) => Object.assign(new Error(code), { code });
+const wrap = (f) => async (...a) => {
+  // DOMException has a numeric legacy `code`: replace it with the errno name.
+  try { return await f(...a); } catch (e) { throw typeof e.code === "string" ? e : fail(ERRNO[e.name] || "EIO"); }
+};
+// An Fs (unkernel's mounts) over a FileSystemDirectoryHandle. Paths are
+// absolute and normalised. No symlinks, modes or times beyond mtime: the
+// API has none. Renames: files only (directories give EXDEV, mv copies).
+function dirFs(root, readOnly) {
+  const parent = async (path) => {
+    const names = path.split("/").filter(Boolean), name = names.pop();
+    let d = root;
+    for (const n of names) d = await d.getDirectoryHandle(n);
+    return [d, name];
+  };
+  const lookup = async (path) => {
+    if (path === "/") return root;
+    const [d, name] = await parent(path);
+    return d.getFileHandle(name).catch((e) => e.name === "TypeMismatchError" ? d.getDirectoryHandle(name) : Promise.reject(e));
+  };
+  const attr = async (h) => {
+    if (h.kind === "directory") return { type: "dir" };
+    const f = await h.getFile();
+    return { type: "file", size: f.size, mtimeMs: f.lastModified };
+  };
+  // ponytail: one createWritable() per write (a copy and a swap in Chrome);
+  // keep a writable open per FsFile if big writes get slow.
+  const edit = async (h, f) => { const w = await h.createWritable({ keepExistingData: true }); try { await f(w); } finally { await w.close(); } };
+  const file = (h) => ({
+    read: wrap(async (off, len) => new Uint8Array(await (await h.getFile()).slice(off, off + len).arrayBuffer())),
+    ...(readOnly ? {} : { write: wrap(async (off, data) => { await edit(h, (w) => w.write({ type: "write", position: off, data })); return data.length; }) }),
+    getattr: wrap(() => attr(h)),
+    setattr: wrap(async (a) => { if (a.size !== undefined && !readOnly) await edit(h, (w) => w.truncate(a.size)); }),
+  });
+  const fs = {
+    getattr: wrap(async (p) => attr(await lookup(p))),
+    readdir: wrap(async (p) => {
+      const out = [];
+      for await (const h of (await lookup(p)).values()) out.push({ name: h.name, type: h.kind === "directory" ? "dir" : "file" });
+      return out;
+    }),
+    open: wrap(async (p, flags) => {
+      const h = await lookup(p);
+      if (h.kind !== "file") throw fail("EISDIR");
+      if (flags.truncate && !readOnly) await edit(h, (w) => w.truncate(0));
+      return file(h);
+    }),
+  };
+  if (readOnly) return fs;
+  return Object.assign(fs, {
+    create: wrap(async (p) => {
+      const [d, name] = await parent(p);
+      if (await d.getFileHandle(name).then(() => true, () => false) || await d.getDirectoryHandle(name).then(() => true, () => false)) throw fail("EEXIST");
+      return file(await d.getFileHandle(name, { create: true }));
+    }),
+    mkdir: wrap(async (p) => { const [d, name] = await parent(p); await d.getDirectoryHandle(name, { create: true }); }),
+    remove: wrap(async (p) => { const [d, name] = await parent(p); await d.removeEntry(name); }),
+    rename: wrap(async (from, to) => {
+      const h = await lookup(from);
+      if (h.kind !== "file" || !h.move) throw fail("EXDEV");
+      const [d, name] = await parent(to);
+      await h.move(d, name);
+    }),
+    setattr: wrap(async (p, a) => { const h = await lookup(p); if (a.size !== undefined && h.kind === "file") await edit(h, (w) => w.truncate(a.size)); }),
+  });
+}
+
+async function boot() {
+  const cpus = Math.max(1, Math.min(16, Number(form.cpus.value) || 1));
+  const term = new Terminal({ convertEol: false, fontSize: 14, theme: { background: "#0b1020" } });
+  const fit = new FitAddon();
+  term.loadAddon(fit);
+  term.open(document.getElementById("term"));
+  fit.fit();
+  status.textContent = "Loading the kernel...";
+  const t0 = performance.now(), dec = new TextDecoder();
+  let prompt = false;
+  // Network via a wisp endpoint (?wisp=<url>, ?net=0 disables), as a spec
+  // (worker mode takes no backend objects); guest addresses are the
+  // 198.18.0.0/15 placeholders wisp maps.
+  const net = params.get("net") === "0" ? undefined
+    : { kind: "net", backend: { kind: "wisp", servers: params.get("wisp") || "wss://wisp.pi0.io:6680/" } };
+  // Persistence: the root is an overlay whose changes go to the data disk
+  // (/data/distros/yocto), kept in IndexedDB. Its name is this page's and the
+  // image's (its ETag or Last-Modified): pages of one origin (a github.io
+  // account) do not share it, and a new image starts from an empty disk (the
+  // old disk's changes would shadow the new image's files); the last one is
+  // deleted then. One tab owns it (a Web Lock held while the page lives);
+  // other tabs run on a memory copy.
+  const head = await fetch(new URL(image, location.href), { method: "HEAD" }).catch(() => null);
+  const stamp = new URL(image, location.href).href + (head?.headers.get("etag") || head?.headers.get("last-modified") || "");
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(location.pathname + stamp)));
+  const name = "meta-unkernel-" + [...hash.slice(0, 6)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const persist = form.persist.checked &&
+    await new Promise((owned) => navigator.locks.request(name, { ifAvailable: true },
+      (lock) => { owned(!!lock); return lock && new Promise(() => {}); }));
+  if (persist) {
+    const last = localStorage.getItem("meta-unkernel-disk");
+    // The SDK keeps a disk in the database "kwdisk:<name>-v1" (dataDiskStore()).
+    if (last && last !== name) indexedDB.deleteDatabase(`kwdisk:${last}-v1`);
+    localStorage.setItem("meta-unkernel-disk", name);
+    if (form.reset.checked) await resetDataDisk({ name });
+    // Without it the browser may drop the disk when storage runs low.
+    await navigator.storage?.persist?.();
+  }
+  const data = { kind: "data", template: "bundled", name, ...(persist ? {} : { mode: "snapshot" }) };
+  const mounts = folder ? { [form.mnt.value || "/mnt/host"]: { fs: dirFs(folder, form.ro.checked), readOnly: form.ro.checked } } : undefined;
+  let vm;  // onOutput may run before createKernel() returns
+  vm = await createKernel({
+    distro: image,
+    disks: [data],
+    cpus,
+    ...(cpus > 1 ? { worker: true } : {}),
+    ...(net ? { net } : {}),
+    ...(mounts ? { mounts } : {}),
+    consoleSize: { cols: term.cols, rows: term.rows },
+    onOutput: (bytes) => {
+      term.write(bytes);
+      if (!prompt && dec.decode(bytes).includes("$ ")) {
+        prompt = true;
+        status.textContent = `Booted to a shell in ${((performance.now() - t0) / 1000).toFixed(1)} s.`;
+        // Show where the user space comes from: Yocto (the kernel is unkernel's).
+        vm?.write("cat /etc/os-release /usr/lib/kw-image\n");
+      }
+    },
+  });
+  status.textContent = `Booting on ${cpus} CPU${cpus > 1 ? "s" : ""}` +
+    (persist ? ", changes kept in this browser" : ", changes in memory only") +
+    (folder ? `, ${folder.name} at ${form.mnt.value}` : "") + "...";
+  term.onData((d) => vm.write(d));
+  addEventListener("resize", () => { fit.fit(); vm.resize(term.cols, term.rows); });
+  vm.exited.then(({ kind }) => { status.textContent = `The machine stopped (${kind}). Reload to boot again.`; });
+  term.focus();
+}
 </script>
 </body>
 </html>
