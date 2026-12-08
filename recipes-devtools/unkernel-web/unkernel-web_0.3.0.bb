@@ -14,7 +14,7 @@ LIC_FILES_CHKSUM = "\
 "
 
 # npm versions carry a build stamp after the release.
-UNKERNEL_VERSION = "${PV}-261207-8a09fc1"
+UNKERNEL_VERSION = "${PV}-261208-e33fa0c"
 XTERM_VERSION = "5.5.0"
 XTERM_FIT_VERSION = "0.10.0"
 # Cross-origin isolation (COOP/COEP) from a service worker, for SMP: more
@@ -28,7 +28,7 @@ SRC_URI = "\
     https://registry.npmjs.org/coi-serviceworker/-/coi-serviceworker-${COI_VERSION}.tgz;subdir=coi;name=coi \
     file://index.html \
 "
-SRC_URI[unkernel.sha256sum] = "806ee3e1d92a95da24193bdebb097b69653c4abd7c55bb5a89264a9a8b623920"
+SRC_URI[unkernel.sha256sum] = "0b150f2c66cba963174b7a90ff82a08b4a1e536b022313e19a893f5f78a24926"
 SRC_URI[xterm.sha256sum] = "bd954fa721872170188cc5d7e83e88db3c83c9a18a4e8d24c2783d26491f59d2"
 SRC_URI[coi.sha256sum] = "6a546d4748e215220de923cf5dbb887104cec1aa7bb9afc2e925ba376a229616"
 SRC_URI[fit.sha256sum] = "917ac44972453d5eed52edc1e50260c76398ce48cf2290c2e60671102bba0b33"
