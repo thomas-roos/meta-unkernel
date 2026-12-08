@@ -5,80 +5,175 @@ A Yocto Project layer that builds root images for
 in a browser or in Node.js. Its user space is plain aarch64, run by a JIT.
 
 With `MACHINE = "unkernel"`, any image works as it is, `core-image-minimal`
-included. This layer builds only the root disk. The kernel comes from
-unkernel's own release.
+included. The layer also builds unkernel's kernel itself (`linux-unkernel`)
+and a web page that boots the image in the browser.
 
 ## Build
 
-```sh
-scripts/build.sh                    # core-image-minimal, in a Debian 13 container (Podman)
-scripts/build.sh core-image-base    # any other image
-WORK=/big/disk scripts/build.sh     # build directory (default ../meta-unkernel-build)
-```
-
-The script uses `bitbake-setup` for poky-wrynose, adds this layer and enables
-the fragment `machine/unkernel`. The result is
-`tmp/deploy/images/unkernel/<image>-unkernel.rootfs.ext4`.
-
-In an existing build:
+Everything is declared in `bitbake-setup.conf.json`: layers pinned by SHA
+(wrynose), fragments, no wrapper scripts, no containers.
 
 ```sh
-bitbake-layers add-layer /path/to/meta-unkernel
-bitbake-config-build enable-fragment machine/unkernel   # or MACHINE = "unkernel"
-bitbake core-image-minimal
+# one-time: bitbake-setup from the pinned bitbake branch
+git clone -q --depth 1 -b 2.18 https://git.openembedded.org/bitbake ~/git/bitbake
+
+# create the build directory (fetches the pinned layers)
+~/git/bitbake/bin/bitbake-setup --setting default top-dir-prefix ~/git/meta-unkernel-build \
+  init --non-interactive --setup-dir-name unkernel bitbake-setup.conf.json unkernel machine/unkernel
+
+cd ~/git/meta-unkernel-build/bitbake-builds/unkernel/build
+. ./init-build-env
+bitbake core-image-minimal          # root disk, kernel and web page
+                                    # (long the first time: builds LLVM)
 ```
+
+Results in `tmp/deploy/images/unkernel/`:
+
+- `<image>-unkernel.rootfs.erofs`: the root disk (erofs with zstd), also as
+  `.ext4`;
+- `unkernel-kernel/unkernel.wasm`: the kernel, bundled with the base
+  initramfs of unkernel's npm release (also `vmlinux.wasm`,
+  `vmlinux32.wasm`, `.config`);
+- `unkernel-web/`: the browser page (see below).
+
+The configuration enables the fragments `machine/unkernel` (`MACHINE`),
+`distro/poky-altcfg` (`DISTRO`, systemd), `core/yocto/sstate-mirror-cdn`,
+and `core/yocto/root-login-with-empty-password` (development images only).
+Change them with `bitbake-config-build` in the build directory, e.g.
+`bitbake-config-build disable-fragment ...`.
 
 ## Boot
 
 ```sh
-npx unkernel --distro tmp/deploy/images/unkernel/core-image-minimal-unkernel.rootfs.ext4
+npx unkernel tmp/deploy/images/unkernel/unkernel-kernel/unkernel.wasm --cpus $(nproc) \
+  --distro tmp/deploy/images/unkernel/core-image-minimal-unkernel.rootfs.erofs
 ```
 
-You get a login on unkernel's console as `user` (no password, passwordless
-sudo).
+It needs Node.js 24 or newer (JSPI); the build has one in
+`tmp/sysroots-components/x86_64/nodejs-bin-native/usr/bin`. `--cpus N`
+(capped at 16) runs the SMP build of the kernel, which `unkernel.wasm` carries as
+a patch (`UNKERNEL_SMP = "0"` in the recipe leaves it out); without it, one
+CPU. Without the kernel argument, unkernel uses its released kernel. You
+get unkernel's console login (`kwbox tty login`) as `user`, with passwordless
+sudo (`sudo -i` for root). `root` with an empty password works for other
+logins (e.g. ssh).
+
+### Keeping changes
+
+The image itself is never written: unkernel mounts it read-only and puts an
+overlay on top as `/`. Without a data disk, changes live in memory and are
+gone at exit. With one, the overlay's upper directory is
+`/data/distros/yocto` on the data disk (an ext4 file system labelled
+`kwdata`, mounted at `/data`), so changes survive reboots:
+
+```sh
+npx unkernel ... --data unkernel-data.img   # created sparse (4 GiB) on first use
+```
+
+The data disk belongs to the image it was used with. After a rebuild, the
+old upper directory still shadows any files it changed, so delete the file
+(or `/data/distros/yocto` in the guest) to start clean. `--snapshot` keeps the
+data disk's writes in memory.
 
 ### In the browser
 
-Every image build also deploys `unkernel-web`: unkernel's browser SDK and
-kernel (from its npm package, checksummed in the recipe), xterm.js and a page
-that boots the image. Serve the deploy directory with HTTP Range support and
-open the page:
+Every image build also deploys `unkernel-web`: unkernel's browser SDK (from
+its npm package, checksummed in the recipe) with this layer's kernel
+(`UNKERNEL_WEB_KERNEL = ""` keeps unkernel's released one), xterm.js and a
+page that boots the image.
+Serve the deploy directory with HTTP Range support and open the page:
 
 ```sh
 cd tmp/deploy/images/unkernel
 npx http-server -p 8080     # any server with Range support; python's http.server has none
-# http://localhost:8080/unkernel-web/?image=../core-image-minimal-unkernel.rootfs.ext4
+# http://localhost:8080/unkernel-web/?image=../core-image-minimal-unkernel.rootfs.erofs
 ```
 
+Before it boots, the page asks for:
+
+- **CPUs**: all host threads by default (up to 16, the kernel's `NR_CPUS`).
+  More than one needs a cross-origin isolated page: `coi-serviceworker`,
+  deployed with it, provides that on any static server (the page reloads
+  once); without it, one CPU.
+- **Keep changes in this browser** (on by default): the data disk lives in
+  the browser's IndexedDB, so changes to `/` survive a reload. Only one tab
+  owns it; other tabs get a memory copy. The disk belongs to the page and the
+  image (its ETag or Last-Modified): a new image starts from an empty disk,
+  and the old one is deleted.
+- **Start from an empty disk**: forget the saved changes.
+- **Share a folder...**: mount a folder of your machine in the guest, at
+  `/mnt/host` unless you change the path. See below.
+
+URL parameters preset the form: `?cpus=N`, `?persist=0`, `?reset=1`.
+Network goes through a Wisp proxy (TCP only, no ICMP); `?net=0` disables
+it, `?wisp=<url>` picks another.
+
+#### Sharing a folder
+
+The folder picker is the File System Access API, so this works in Chrome
+and Edge only (the button is hidden elsewhere); the browser asks you to
+allow access. The page serves the folder to the guest over unkernel's 9p
+mounts: guest reads and writes reach the folder directly, nothing is
+uploaded anywhere.
+
+- Tick **read-only** before picking the folder: it also decides whether the
+  browser is asked for write access.
+- Files show as owned by `user` (uid 1000). The API has no symlinks or
+  permission bits.
+- Renames work on files only; `mv` of a directory copies it.
+- Each write makes the browser copy the file, so big files write slowly.
+  Configs and logs are fine.
+
+With the CLI, `--mount HOSTDIR:GUESTPATH[:ro]` does the same (repeatable,
+no such limits).
+
 `scripts/publish-pages.sh tmp/deploy/images/unkernel` puts the page and the
-image on the `gh-pages` branch for GitHub Pages. The page runs the kernel on
-one CPU without network.
+image on the `gh-pages` branch for GitHub Pages.
 
 ## What the machine does
 
 - Tune: cortexa57 (armv8-a with CRC). unkernel's JIT has no SVE, PAC, BTI or
   MTE. This tune shares its package architecture, and so its sstate, with
   qemuarm64.
-- Kernel: `linux-dummy`. unkernel brings its own kernel, with no modules.
-- Image: ext4 labelled `kwroot`, the label unkernel looks for.
+- `virtual/kernel` is `linux-dummy`: the kernel is not in the image and has
+  no modules. `linux-unkernel` builds it separately.
+- Image: erofs (zstd) and ext4, labelled `kwroot`, the label unkernel looks
+  for. No `udev-hwdb`: there is no hardware.
 - `kw-distro`, pulled in for every image, adds:
-  - the inittab lines that start unkernel's console (`kwbox tty login` on
-    hvc0) and its services (`/usr/lib/kw/rc`);
+  - the boot glue that starts unkernel's services (`/usr/lib/kw/rc`) and its
+    console (`kwbox tty login` on hvc0): systemd units with systemd,
+    inittab lines with sysvinit;
   - `/usr/lib/kw-distro`;
   - the sudoers entry for `user`.
 - `EXTRA_IMAGEDEPENDS` deploys `unkernel-web` next to the image.
 - The class `unkernel-image`, added to every image, creates `user` and writes
   `/usr/lib/kw-image`, an id that changes with every build.
 
-The image must use sysvinit or busybox init. unkernel does not support
-systemd as PID 1. The image must not contain kwbox or `/usr/lib/kw`; unkernel
-overlays its own.
+The image must not contain kwbox or `/usr/lib/kw`; unkernel overlays its own.
+
+## The kernel (`linux-unkernel`)
+
+Linux 7.3.8 from kernel.org with unkernel's arch/wasm series, from its git
+tree at `UNKERNEL_SRCREV`, the commit of the npm release the recipes use (the
+kernel and the SDK must match), configured with upstream's `kw_defconfig`.
+`UNKERNEL_SMP = "1"` (the default) also builds the SMP kernel
+(`kw_smp.config`, kwemu with atomics). `rebundle.mjs` bundles the kernel with
+the npm release's base initramfs and data disk template, and the SMP kernel
+as the UP-to-SMP patch.
+
+For a bbappend: patches in `SRC_URI` apply on top of unkernel's series,
+`UNKERNEL_KERNEL_FRAGMENTS` names config fragments (`files/config/<name>.config`)
+merged after `kw_defconfig` (an option the merge drops fails `do_configure`),
+and `UNKERNEL_MAKE_ARGS` passes extra make arguments.
+
+The toolchain is built too: `unkernel-llvm-native` (LLVM 22.1.8's clang and
+wasm-ld with unkernel's `kernel/patches/llvm`, pinned on their own so a kernel
+bump does not rebuild LLVM, plus an `--emit-relocs` fix), and prebuilt Zig,
+Binaryen and Node.js.
 
 ## Not done yet
 
-- erofs with zstd, the format of upstream's images (smaller, streams over
-  HTTP).
-- Building unkernel's kernel (`unkernel.wasm`) in Yocto.
+- Building the base initramfs (taken from unkernel's npm release).
 
 ## License
 
