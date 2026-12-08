@@ -1,0 +1,15 @@
+[Unit]
+Description=unkernel guest setup: mounts, hostname, welcome banner, network
+Before=multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+StandardInput=tty
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/hvc0
+ExecStart=/bin/sh -c '/usr/lib/kw/rc; /usr/lib/kw/welcome; /usr/lib/kw/net background'
+
+[Install]
+WantedBy=multi-user.target

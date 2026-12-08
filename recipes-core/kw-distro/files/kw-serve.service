@@ -1,0 +1,11 @@
+[Unit]
+Description=unkernel vsock terminal server (kwbox tty serve)
+After=kw-boot.service
+
+[Service]
+Restart=always
+RestartSec=1
+ExecStart=/bin/sh -c '/usr/lib/kw/net wait 2>/dev/null; exec /usr/bin/kwbox tty serve'
+
+[Install]
+WantedBy=multi-user.target

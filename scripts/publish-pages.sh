@@ -5,11 +5,11 @@
 #   e.g. scripts/publish-pages.sh build/tmp/deploy/images/unkernel core-image-minimal
 set -euo pipefail
 layer=$(cd "$(dirname "$0")/.." && pwd)
-deploy=$1 img=${2:-core-image-minimal}-unkernel.rootfs.ext4
+deploy=$1 img=${2:-core-image-minimal}-unkernel.rootfs.erofs
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cp -r "$deploy/unkernel-web/." "$tmp/"
-cp -L "$deploy/$img" "$tmp/core-image-minimal-unkernel.rootfs.ext4"
+cp -L "$deploy/$img" "$tmp/core-image-minimal-unkernel.rootfs.erofs"
 touch "$tmp/.nojekyll"
 # ponytail: one orphan commit, force-pushed; the image is never kept in history.
 git -C "$tmp" init -q -b gh-pages
