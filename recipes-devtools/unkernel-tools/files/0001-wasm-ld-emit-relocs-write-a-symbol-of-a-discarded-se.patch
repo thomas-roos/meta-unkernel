@@ -1,0 +1,30 @@
+From: Thomas Roos
+Subject: [PATCH] wasm-ld: --emit-relocs: write a symbol of a discarded segment
+ without one
+
+A data symbol whose input segment the linker script discarded has a
+segment but no output segment; writing its index crashed.
+
+Upstream-Status: Inappropriate [unkernel wasm port]
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ lld/wasm/SyntheticSections.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/lld/wasm/SyntheticSections.cpp b/lld/wasm/SyntheticSections.cpp
+index 5e7b9c229..473725e43 100644
+--- a/lld/wasm/SyntheticSections.cpp
++++ b/lld/wasm/SyntheticSections.cpp
+@@ -676,7 +676,8 @@ void LinkingSection::writeBody() {
+       } else if (isa<DataSymbol>(sym)) {
+         writeStr(sub.os, sym->getName(), "sym name");
+         if (auto *dataSym = dyn_cast<DefinedData>(sym)) {
+-          if (dataSym->segment) {
++          // A segment the linker script discarded has no output segment.
++          if (dataSym->segment && dataSym->segment->outputSeg) {
+             writeUleb128(sub.os, dataSym->getOutputSegmentIndex(), "index");
+             writeUleb128(sub.os, dataSym->getOutputSegmentOffset(),
+                          "data offset");
+-- 
+2.56.1
