@@ -2,11 +2,11 @@
 # Publish the unkernel-web page and a built image to the gh-pages branch (GitHub Pages serves
 # it with Range support, which the page needs to read the image lazily).
 # Usage: scripts/publish-pages.sh <deploy dir> [image]
-#   e.g. scripts/publish-pages.sh build/tmp/deploy/images/unkernel core-image-minimal
+#   e.g. scripts/publish-pages.sh build/tmp/deploy/images/unkernel unkernel-image-demo
 # PAGES_REMOTE: the repository to push to (default: this layer's origin).
 set -euo pipefail
 layer=$(cd "$(dirname "$0")/.." && pwd)
-deploy=$1 img=${2:-core-image-minimal}-unkernel.rootfs.erofs
+deploy=$1 img=${2:-unkernel-image-demo}-unkernel.rootfs.erofs
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cp -r "$deploy/unkernel-web/." "$tmp/"

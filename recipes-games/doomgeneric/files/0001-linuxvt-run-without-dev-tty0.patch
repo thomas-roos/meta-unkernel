@@ -1,0 +1,46 @@
+From 0887cae6763289caaa673ddf00fbd68677a9c420 Mon Sep 17 00:00:00 2001
+From: Thomas Roos <thomas@exein.io>
+Date: Tue, 8 Dec 2026 18:21:55 +0100
+Subject: [PATCH] linuxvt: run without /dev/tty0
+
+On a system whose console is not a virtual terminal (a serial or hvc
+console, as on unkernel), /dev/tty0 does not exist and DG_Init() stopped
+with an error. Nothing else draws on the framebuffer there, so skip the
+KD_GRAPHICS switch and go on.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ doomgeneric/doomgeneric_linuxvt.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/doomgeneric/doomgeneric_linuxvt.c b/doomgeneric/doomgeneric_linuxvt.c
+index dd58ab2..f7eaefc 100644
+--- a/doomgeneric/doomgeneric_linuxvt.c
++++ b/doomgeneric/doomgeneric_linuxvt.c
+@@ -468,8 +468,12 @@ void DG_Init() {
+ 	
+ 
+ 	ttyFd = open("/dev/tty0", O_RDWR);
+-	if (ttyFd < 0)
+-		I_Error("Failed to open TTY device: %s", strerror(errno));
++	if (ttyFd < 0) {
++		// No virtual terminal (e.g. a serial or hvc console): nothing
++		// draws on the framebuffer but us, so skip the text/graphics switch.
++		printf("No /dev/tty0 (%s): not switching the VT to graphics mode\n", strerror(errno));
++		goto input;
++	}
+ 
+ 	if (ioctl(ttyFd, KDGETMODE, &savedTtyMode) < 0)
+ 		I_Error("Failed to get TTY mode: %s", strerror(errno));
+@@ -490,6 +494,7 @@ void DG_Init() {
+ 		fprintf(stderr, "Warning: failed to unblank framebuffer: %s\n", strerror(errno));
+ 
+ 
++input:
+ 	// clear the screen
+ 	memset(fbPtr, 0, fbStride * fbHeight);
+ 
+-- 
+2.56.1
+

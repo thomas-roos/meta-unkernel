@@ -31,6 +31,13 @@ bitbake core-image-minimal          # root disk, kernel and web page
 small game on the display (fbdev, evdev, ALSA): log in and run `glimmer`
 (the login says so when there is a display).
 
+The configuration `unkernel-demo` (`... bitbake-setup.conf.json unkernel-demo
+machine/unkernel`, or `bitbake-config-build enable-fragment unkernel/doom` in
+an existing build) also puts Doom in every image: `doomgeneric`, id
+Software's engine (GPL) on the framebuffer and evdev, with Freedoom Phase 1
+as its game data (BSD; no commercial WAD). Run `doom`. The GitHub Pages
+image is `unkernel-image-demo` from this configuration (38 MB).
+
 Results in `tmp/deploy/images/unkernel/`:
 
 - `<image>-unkernel.rootfs.erofs`: the root disk (erofs with zstd), also as
