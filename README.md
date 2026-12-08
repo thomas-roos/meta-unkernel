@@ -8,6 +8,11 @@ With `MACHINE = "unkernel"`, any image works as it is, `core-image-minimal`
 included. The layer also builds unkernel's kernel itself (`linux-unkernel`)
 and a web page that boots the image in the browser.
 
+Try it: <https://thomas-roos.github.io/meta-unkernel/> (`unkernel-image-demo`
+with Doom, 38 MB).
+
+![Booting unkernel-image-demo with npx unkernel, to a shell (1.5x speed)](docs/images/boot.gif)
+
 ## Build
 
 Everything is declared in `bitbake-setup.conf.json`: layers pinned by SHA
@@ -26,6 +31,11 @@ cd ~/git/meta-unkernel-build/bitbake-builds/unkernel/build
 bitbake core-image-minimal          # root disk, kernel and web page
                                     # (long the first time: builds LLVM)
 ```
+
+<p>
+<img src="docs/images/doom.gif" width="320" alt="Freedoom E1M1 in doomgeneric, on the guest's /dev/fb0">
+<img src="docs/images/glimmer.png" width="320" alt="glimmer's title screen">
+</p>
 
 `unkernel-image-demo` is `core-image-minimal` plus `glimmer`, unkernel's
 small game on the display (fbdev, evdev, ALSA): log in and run `glimmer`
@@ -87,6 +97,8 @@ old upper directory still shadows any files it changed, so delete the file
 data disk's writes in memory.
 
 ### In the browser
+
+![The page: glimmer on the display above the terminal, 16 CPUs](docs/images/page.jpg)
 
 Every image build also deploys `unkernel-web`: unkernel's browser SDK (from
 its npm package, checksummed in the recipe) with this layer's kernel
