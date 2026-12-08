@@ -11,7 +11,7 @@ and a web page that boots the image in the browser.
 Try it: <https://thomas-roos.github.io/meta-unkernel/> (`unkernel-image-demo`
 with Doom, 38 MB).
 
-![Booting unkernel-image-demo with npx unkernel, to a shell (1.5x speed)](docs/images/boot.gif)
+![The page booting unkernel-image-demo to a shell in 7 s on 16 CPUs, then Doom](docs/images/boot.gif)
 
 ## Build
 
@@ -31,11 +31,6 @@ cd ~/git/meta-unkernel-build/bitbake-builds/unkernel/build
 bitbake core-image-minimal          # root disk, kernel and web page
                                     # (long the first time: builds LLVM)
 ```
-
-<p>
-<img src="docs/images/doom.gif" width="320" alt="Freedoom E1M1 in doomgeneric, on the guest's /dev/fb0">
-<img src="docs/images/glimmer.png" width="320" alt="glimmer's title screen">
-</p>
 
 `unkernel-image-demo` is `core-image-minimal` plus `glimmer`, unkernel's
 small game on the display (fbdev, evdev, ALSA): log in and run `glimmer`
@@ -98,7 +93,7 @@ data disk's writes in memory.
 
 ### In the browser
 
-![The page: glimmer on the display above the terminal, 16 CPUs](docs/images/page.jpg)
+![Doom (doomgeneric with Freedoom) on the page's display, above the terminal](docs/images/doom.png)
 
 Every image build also deploys `unkernel-web`: unkernel's browser SDK (from
 its npm package, checksummed in the recipe) with this layer's kernel
