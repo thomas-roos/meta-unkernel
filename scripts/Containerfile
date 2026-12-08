@@ -1,7 +1,0 @@
-FROM docker.io/library/debian:trixie
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-  build-essential chrpath cpio debianutils diffstat file gawk gcc git iputils-ping libacl1 lz4 \
-  locales python3 python3-git python3-jinja2 python3-pexpect python3-subunit python3-websockets \
-  socat texinfo unzip wget xz-utils zstd ca-certificates sudo \
- && sed -i 's/^# *en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen && locale-gen && rm -rf /var/lib/apt/lists/*
-ENV LANG=en_US.UTF-8
