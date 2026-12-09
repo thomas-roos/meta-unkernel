@@ -1,1 +1,1 @@
-unkernel-image-demo-unkernel.rootfs-850cd4864f4a.erofs
+unkernel-image-demo-unkernel.rootfs-832ab3638f13.erofs

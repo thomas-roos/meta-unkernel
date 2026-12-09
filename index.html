@@ -36,15 +36,18 @@
   <label><input type="checkbox" name="persist" checked> Keep changes in this browser</label>
   <label><input type="checkbox" name="reset"> Start from an empty disk</label>
   <label>Display <select name="display">
-    <option value="640x480">640x480</option><option value="1280x720">1280x720</option>
+    <option value="1280x720">1280x720</option><option value="640x480">640x480</option>
     <option value="window">window size</option><option value="0">none</option>
   </select></label>
+  <label><input type="checkbox" name="gpu" checked> GL (virtio-gpu on WebGL2)</label>
   <span id="share">
     <button type="button" id="pick">Share a folder...</button> <span id="picked"></span>
     at <input type="text" name="mnt" value="/mnt/host">
     <label><input type="checkbox" name="ro"> read-only</label>
   </span>
   <button type="submit"><b>Boot</b></button>
+  <button type="button" id="rebootBtn" disabled title="Boot again with these options, keeping the disk">Reboot</button>
+  <button type="button" id="resetBtn" title="Boot from an empty disk: the changes kept in this browser are lost">Reset</button>
 </form>
 <canvas id="screen" tabindex="0" hidden></canvas>
 <div id="term"></div>
@@ -63,7 +66,8 @@ const status = document.getElementById("status"), form = document.getElementById
 document.querySelector("header b").textContent = image.split("/").pop().replace(/-unkernel\.rootfs.*$/, "");
 document.title = `meta-unkernel: ${document.querySelector("header b").textContent} in your browser`;
 
-// Options, preset from the URL: ?cpus=N, ?persist=0, ?reset=1, ?display=WxH|window|0.
+// Options, preset from the URL: ?cpus=N, ?persist=0, ?reset=1, ?display=WxH|window|0, ?gpu=0;
+// ?boot=1 boots at once (Reboot and Reset use it).
 // CPUs: all host threads (the kernel's NR_CPUS caps at 16) when the page is
 // cross-origin isolated, else one. More than one runs the kernel in a worker
 // (a CPU waiting for another may not block the page).
@@ -72,6 +76,7 @@ form.cpus.value = Number(params.get("cpus")) ||
 form.persist.checked = params.get("persist") !== "0";
 form.reset.checked = params.get("reset") === "1";
 if (params.has("display")) form.display.value = params.get("display");
+form.gpu.checked = params.get("gpu") !== "0";
 
 // A host folder (Chromium's File System Access API), served to the guest over 9p.
 let folder = null;
@@ -81,7 +86,25 @@ document.getElementById("pick").onclick = async () => {
   document.getElementById("picked").textContent = folder ? folder.name : "";
 };
 
-form.onsubmit = (e) => { e.preventDefault(); form.hidden = true; boot(); };
+// Boot works once; then Reboot boots the page again with the form's options
+// (a shared folder has to be picked again). Reset does the same from an empty
+// disk, booted or not.
+const again = (reset) => {
+  const q = new URLSearchParams(params);
+  q.set("cpus", form.cpus.value); q.set("persist", form.persist.checked ? "1" : "0");
+  q.set("display", form.display.value); q.set("gpu", form.gpu.checked ? "1" : "0");
+  q.set("reset", reset ? "1" : "0"); q.set("boot", "1");
+  location.search = q;
+};
+form.onsubmit = (e) => {
+  e.preventDefault();
+  form.querySelector("button[type=submit]").disabled = true;
+  document.getElementById("rebootBtn").disabled = false;
+  boot();
+};
+document.getElementById("rebootBtn").onclick = () => again(false);
+document.getElementById("resetBtn").onclick = () => again(true);
+if (params.get("boot") === "1") form.requestSubmit();
 
 // errno for the File System Access API's DOMExceptions (others: EIO).
 const ERRNO = { NotFoundError: "ENOENT", TypeMismatchError: "ENOTDIR", InvalidModificationError: "ENOTEMPTY",
@@ -188,6 +211,7 @@ async function boot() {
     if (last && last !== name) indexedDB.deleteDatabase(`kwdisk:${last}-v1`);
     localStorage.setItem("meta-unkernel-disk", name);
     if (form.reset.checked) await resetDataDisk({ name });
+    form.reset.checked = false;  // Reboot keeps the disk
     // Without it the browser may drop the disk when storage runs low.
     await navigator.storage?.persist?.();
   }
@@ -209,6 +233,9 @@ async function boot() {
     },
     // A published image's name pins its build, so its ranges need only match
     // its size (ignoreValidator, unkernel#239: GitHub Pages' skewed ETags).
+    // GL: a virtio-gpu (/dev/dri/card0) whose 3D renders on this page's WebGL2
+    // (try: gzdoom, with the gzdoom fragment). virgl.wasm loads on first use.
+    ...(form.gpu.checked ? { gl: true, gpu: true } : {}),
     distro: published ? { kind: "http", url, ignoreValidator: true } : image,
     disks: [data],
     cpus,
@@ -231,7 +258,14 @@ async function boot() {
     (folder ? `, ${folder.name} at ${form.mnt.value}` : "") + "...";
   term.onData((d) => vm.write(d));
   const draw = () => {
-    const f = !screen.hidden && vm.frame();
+    // A GL client's scanout (virtio-gpu) comes from the renderer's texture and
+    // shows the canvas at its size; else /dev/fb0's pixels.
+    const so = vm.gl?.gpu?.scanout;
+    if (so && (screen.hidden || screen.width !== so.width || screen.height !== so.height)) {
+      Object.assign(screen, { hidden: false, width: so.width, height: so.height }); screen.focus(); fit.fit();
+    }
+    const gl = !screen.hidden && vm.gl?.gpu?.drawFrame(ctx);
+    const f = !screen.hidden && (gl === null || gl === undefined) && vm.frame();
     if (f) ctx.putImageData(new ImageData(f.data, f.width, f.height), 0, 0);
     requestAnimationFrame(draw);
   };
