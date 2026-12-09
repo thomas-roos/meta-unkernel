@@ -29,6 +29,9 @@ do_install() {
 		# for every console), they would fight over the terminal.
 		install -d ${D}${sysconfdir}/systemd/system
 		ln -sf /dev/null ${D}${sysconfdir}/systemd/system/serial-getty@hvc0.service
+		# The clock comes from the browser (no RTC, no drift), and NTP is UDP,
+		# which Wisp servers may not carry: no time sync.
+		ln -sf /dev/null ${D}${sysconfdir}/systemd/system/systemd-timesyncd.service
 	fi
 }
 
