@@ -25,6 +25,11 @@ SRC_URI += "\
     https://registry.npmjs.org/unkernel/-/unkernel-${UNKERNEL_NPM_VERSION}.tgz;subdir=unkernel-npm;name=npm \
     file://tools/rebundle.mjs \
 "
+# Fixes to the arch/wasm port, applied on top of unkernel's series.
+SRC_URI += "\
+    file://patches/0001-scripts-kallsyms-data-section.patch \
+    file://patches/0002-wasm-bound-the-nofault-kernel-accessors-by-the-linear-memory.patch \
+"
 SRC_URI[linux.sha256sum] = "92e118f37ec9971bb20f91144cc5907fac4af7899f60109681ce2462e0e22eec"
 # The base initramfs comes from this release (KW_ABI_VERSION 6, as at
 # UNKERNEL_SRCREV). Same version as unkernel-web.
