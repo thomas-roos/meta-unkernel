@@ -81,7 +81,7 @@ form.reset.checked = params.get("reset") === "1";
 if (params.has("display")) form.display.value = params.get("display");
 form.gpu.checked = params.get("gpu") !== "0";
 // The default server is the build's UNKERNEL_WEB_WISP.
-form.wisp.value = params.get("net") === "0" ? "" : params.get("wisp") ?? "wss://unkernel-wisp.roosesweb.workers.dev/";
+form.wisp.value = params.get("net") === "0" ? "" : params.get("wisp") ?? "";
 
 // A host folder (Chromium's File System Access API), served to the guest over 9p.
 let folder = null;
