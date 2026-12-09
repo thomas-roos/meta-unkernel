@@ -9,9 +9,9 @@ included. The layer also builds unkernel's kernel itself (`linux-unkernel`)
 and a web page that boots the image in the browser.
 
 Try it: <https://thomas-roos.github.io/meta-unkernel/> (`unkernel-image-demo`
-with Doom, 38 MB).
+with GZDoom, 65 MB): run `gzdoom`.
 
-![The page booting unkernel-image-demo to a shell in 7 s on 16 CPUs, then Doom](docs/images/boot.gif)
+![The page booting unkernel-image-demo to a shell in 8 s, then GZDoom at 1280x720](docs/images/boot.gif)
 
 ## Build
 
@@ -36,12 +36,15 @@ bitbake core-image-minimal          # root disk, kernel and web page
 small game on the display (fbdev, evdev, ALSA): log in and run `glimmer`
 (the login says so when there is a display).
 
-The configuration `unkernel-demo` (`... bitbake-setup.conf.json unkernel-demo
-machine/unkernel`, or `bitbake-config-build enable-fragment unkernel/doom` in
-an existing build) also puts Doom in every image: `doomgeneric`, id
-Software's engine (GPL) on the framebuffer and evdev, with Freedoom Phase 1
-as its game data (BSD; no commercial WAD). Run `doom`. The GitHub Pages
-image is `unkernel-image-demo` from this configuration (38 MB).
+The configuration `doom-demo` (`... bitbake-setup.conf.json doom-demo
+machine/unkernel`) also puts Doom in every image: GZDoom (GPL) from
+[meta-doom](https://github.com/thomas-roos/meta-doom) (with meta-oe), with
+Freedoom Phase 1 as its game data (BSD; no commercial WAD). It renders with
+GLES through Mesa's virgl driver on unkernel's virtio-gpu, whose renderer runs
+on the page's WebGL2, at the display's resolution (fragment `unkernel/gzdoom`:
+Mesa with virgl only, no LLVM; SDL2 on KMS). Boot with the page's GL option
+and run `gzdoom`. The GitHub Pages image is `unkernel-image-demo` from this
+configuration (65 MB).
 
 Results in `tmp/deploy/images/unkernel/`:
 
@@ -93,7 +96,7 @@ data disk's writes in memory.
 
 ### In the browser
 
-![Doom (doomgeneric with Freedoom) on the page's display, above the terminal](docs/images/doom.png)
+![GZDoom with Freedoom at 1280x720, in GL on the page's WebGL2, above the terminal](docs/images/gzdoom.png)
 
 Every image build also deploys `unkernel-web`: unkernel's browser SDK (from
 its npm package, checksummed in the recipe) with this layer's kernel
@@ -122,14 +125,20 @@ Before it boots, the page asks for:
   a rebuild.
 - **Start from an empty disk**: forget the saved changes.
 - **Display**: the screen a program gets when it opens `/dev/fb0` (with the
-  keyboard and a pointer as evdev devices): 640x480, 1280x720, the window's
+  keyboard and a pointer as evdev devices): 1280x720, 640x480, the window's
   size, or none. It shows above the terminal while a program has it open;
   the program may set its own size. `unkernel-image-demo` (below) has one.
+- **GL** (on by default): a virtio-gpu (`/dev/dri/card0`) with 3D, rendered
+  on the page's WebGL2 (`virgl.wasm` loads on the guest's first GL use). A
+  KMS client's frames (GZDoom, kmscube) show on the display.
 - **Share a folder...**: mount a folder of your machine in the guest, at
   `/mnt/host` unless you change the path. See below.
 
+**Boot** starts the machine. Then **Reboot** boots it again with the form's
+options, keeping the disk, and **Reset** does so from an empty disk.
+
 URL parameters preset the form: `?cpus=N`, `?persist=0`, `?reset=1`,
-`?display=WxH|window|0`.
+`?display=WxH|window|0`, `?gpu=0`; `?boot=1` boots at once.
 Network goes through a Wisp proxy (TCP only, no ICMP); `?net=0` disables
 it, `?wisp=<url>` picks another.
 

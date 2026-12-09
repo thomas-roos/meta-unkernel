@@ -1,7 +1,0 @@
-#!/bin/sh
-# doomgeneric looks for an IWAD in the current directory only: default to Freedoom.
-case " $* " in
-*" -iwad "*) ;;
-*) set -- -iwad /usr/share/games/doom/freedoom1.wad "$@" ;;
-esac
-exec doomgeneric "$@"
