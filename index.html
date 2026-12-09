@@ -29,7 +29,7 @@
 <header>
   <b>core-image-minimal</b>, built by <a href="https://github.com/thomas-roos/meta-unkernel">meta-unkernel</a>
   with <code>MACHINE = "unkernel"</code>, booting on <a href="https://unkernel.dev">unkernel</a>
-  (Linux compiled to WebAssembly). Everything runs in this tab. <span id="status"></span>
+  (Linux compiled to WebAssembly). Everything runs in this tab. <span id="status"></span> <span id="netStatus"></span>
 </header>
 <form id="opts">
   <label>CPUs <input type="number" name="cpus" min="1" max="16"></label>
@@ -45,6 +45,8 @@
     at <input type="text" name="mnt" value="/mnt/host">
     <label><input type="checkbox" name="ro"> read-only</label>
   </span>
+  <label title="A Wisp server for the guest's TCP (see the README: scripts/wisp-server.py, scripts/wisp-worker.js); empty: no network">Network
+    <input type="text" name="wisp" size="26" placeholder="none"></label>
   <button type="submit"><b>Boot</b></button>
   <button type="button" id="rebootBtn" disabled title="Boot again with these options, keeping the disk">Reboot</button>
   <button type="button" id="resetBtn" title="Boot from an empty disk: the changes kept in this browser are lost">Reset</button>
@@ -66,7 +68,8 @@ const status = document.getElementById("status"), form = document.getElementById
 document.querySelector("header b").textContent = image.split("/").pop().replace(/-unkernel\.rootfs.*$/, "");
 document.title = `meta-unkernel: ${document.querySelector("header b").textContent} in your browser`;
 
-// Options, preset from the URL: ?cpus=N, ?persist=0, ?reset=1, ?display=WxH|window|0, ?gpu=0;
+// Options, preset from the URL: ?cpus=N, ?persist=0, ?reset=1, ?display=WxH|window|0, ?gpu=0,
+// ?wisp=<url> (?net=0: none);
 // ?boot=1 boots at once (Reboot and Reset use it).
 // CPUs: all host threads (the kernel's NR_CPUS caps at 16) when the page is
 // cross-origin isolated, else one. More than one runs the kernel in a worker
@@ -77,6 +80,8 @@ form.persist.checked = params.get("persist") !== "0";
 form.reset.checked = params.get("reset") === "1";
 if (params.has("display")) form.display.value = params.get("display");
 form.gpu.checked = params.get("gpu") !== "0";
+// The default server is the build's UNKERNEL_WEB_WISP.
+form.wisp.value = params.get("net") === "0" ? "" : params.get("wisp") ?? "wss://unkernel-wisp.roosesweb.workers.dev/";
 
 // A host folder (Chromium's File System Access API), served to the guest over 9p.
 let folder = null;
@@ -93,6 +98,7 @@ const again = (reset) => {
   const q = new URLSearchParams(params);
   q.set("cpus", form.cpus.value); q.set("persist", form.persist.checked ? "1" : "0");
   q.set("display", form.display.value); q.set("gpu", form.gpu.checked ? "1" : "0");
+  q.set("wisp", form.wisp.value.trim()); q.delete("net");
   q.set("reset", reset ? "1" : "0"); q.set("boot", "1");
   location.search = q;
 };
@@ -186,11 +192,21 @@ async function boot() {
   status.textContent = "Loading the kernel...";
   const t0 = performance.now(), dec = new TextDecoder();
   let prompt = false;
-  // Network via a wisp endpoint (?wisp=<url>, ?net=0 disables), as a spec
-  // (worker mode takes no backend objects); guest addresses are the
-  // 198.18.0.0/15 placeholders wisp maps.
-  const net = params.get("net") === "0" ? undefined
-    : { kind: "net", backend: { kind: "wisp", servers: params.get("wisp") || "wss://wisp.pi0.io:6680/" } };
+  // Network via the Network field's Wisp server, as a spec (worker mode takes
+  // no backend objects); guest addresses are the 198.18.0.0/15 placeholders
+  // wisp maps. A server that refuses this page's origin fails silently in the
+  // guest, so try it once and say so.
+  const wisp = form.wisp.value.trim();
+  const net = wisp ? { kind: "net", backend: { kind: "wisp", servers: wisp } } : undefined;
+  const netStatus = document.getElementById("netStatus");
+  netStatus.textContent = wisp ? "" : "No network.";
+  if (wisp) {
+    try {
+      const ws = new WebSocket(wisp);
+      ws.onopen = () => ws.close();
+      ws.onerror = () => { netStatus.textContent = `No network: the Wisp server ${wisp} refused this page (${location.origin}).`; };
+    } catch { netStatus.textContent = `No network: ${wisp} is not a ws:// or wss:// URL.`; }
+  }
   // Persistence: the root is an overlay whose changes go to the data disk
   // (/data/distros/yocto), kept in IndexedDB. Its name is this page's and the
   // image URL's: pages of one origin (a github.io account) do not share it,
