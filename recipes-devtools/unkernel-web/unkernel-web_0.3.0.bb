@@ -44,6 +44,12 @@ PACKAGE_ARCH = "${MACHINE_ARCH}"
 UNKERNEL_WEB_KERNEL ?= "linux-unkernel"
 do_deploy[depends] += "${@'${UNKERNEL_WEB_KERNEL}:do_deploy' if d.getVar('UNKERNEL_WEB_KERNEL') else ''}"
 
+# The page's default Wisp server for the guest's network (its Network field;
+# ?wisp= overrides it), e.g. your Cloudflare Worker (scripts/wisp-worker.js):
+#   UNKERNEL_WEB_WISP = "wss://<worker>.<account>.workers.dev/"
+# Empty: no network unless the field is filled in.
+UNKERNEL_WEB_WISP ?= "wss://wisp.pi0.io:6680/"
+
 do_configure[noexec] = "1"
 do_compile[noexec] = "1"
 
@@ -53,7 +59,8 @@ do_deploy() {
 	cp -r ${S}/unkernel/package/dist/. $d/unkernel/
 	install -m 0644 ${S}/xterm/package/lib/xterm.js ${S}/xterm/package/css/xterm.css \
 		${S}/xterm-fit/package/lib/addon-fit.js $d/xterm/
-	install -m 0644 ${S}/coi/package/coi-serviceworker.min.js ${S}/index.html $d/
+	install -m 0644 ${S}/coi/package/coi-serviceworker.min.js $d/
+	sed 's|@UNKERNEL_WEB_WISP@|${UNKERNEL_WEB_WISP}|' ${S}/index.html > $d/index.html
 	if [ -n "${UNKERNEL_WEB_KERNEL}" ]; then
 		install -m 0644 ${DEPLOY_DIR_IMAGE}/unkernel-kernel/unkernel.wasm $d/unkernel/unkernel.wasm
 	fi

@@ -105,10 +105,16 @@ page that boots the image.
 Serve the deploy directory with HTTP Range support and open the page:
 
 ```sh
-cd tmp/deploy/images/unkernel
-npx http-server -p 8080     # any server with Range support; python's http.server has none
-# http://localhost:8080/unkernel-web/?image=../core-image-minimal-unkernel.rootfs.erofs
+scripts/serve.py tmp/deploy/images/unkernel   # Python 3 with Range support; python's http.server has none
+# http://127.0.0.1:8080/unkernel-web/?image=../core-image-minimal-unkernel.rootfs.erofs
 ```
+
+`--public` also puts it on a public https URL through
+[tunnelmole](https://tunnelmole.com) (needs `npx`), behind a password (user
+`unkernel`; `--password`, else a random one it prints). The free URL
+changes on every start and contains your public IP address, and booting is
+slower: every read of the image is a round trip through the tunnel (about
+80 s to a shell, against 8 s locally).
 
 Before it boots, the page asks for:
 
@@ -133,14 +139,42 @@ Before it boots, the page asks for:
   KMS client's frames (GZDoom, kmscube) show on the display.
 - **Share a folder...**: mount a folder of your machine in the guest, at
   `/mnt/host` unless you change the path. See below.
+- **Network**: the Wisp server that carries the guest's TCP (no UDP, no
+  ICMP); empty for none. See below.
 
 **Boot** starts the machine. Then **Reboot** boots it again with the form's
 options, keeping the disk, and **Reset** does so from an empty disk.
 
 URL parameters preset the form: `?cpus=N`, `?persist=0`, `?reset=1`,
-`?display=WxH|window|0`, `?gpu=0`; `?boot=1` boots at once.
-Network goes through a Wisp proxy (TCP only, no ICMP); `?net=0` disables
-it, `?wisp=<url>` picks another.
+`?display=WxH|window|0`, `?gpu=0`, `?wisp=<url>` (`?net=0` for none);
+`?boot=1` boots at once.
+
+#### Network
+
+The guest's TCP connections go over a WebSocket to a
+[Wisp](https://github.com/MercuryWorkshop/wisp-protocol) server, which opens
+them from its own machine (no UDP, no ICMP). The Network field takes its URL:
+
+- `wss://wisp.pi0.io:6680/` (the default): unkernel's public server. It
+  serves pages on localhost and unkernel.dev only; on other sites, such as
+  GitHub Pages, the page says the server refused it. `UNKERNEL_WEB_WISP` in
+  `local.conf` sets another default (your Worker, below), or none with "".
+- `ws://127.0.0.1:6001/`: `scripts/wisp-server.py` on your machine (Python 3,
+  nothing to install). The guest's traffic leaves from your machine, and it
+  cannot reach private, LAN or loopback addresses. Allow the page's origin:
+
+  ```sh
+  scripts/wisp-server.py --origin https://<user>.github.io
+  ```
+
+  Chrome asks once to let the site reach your local network.
+- `wss://<worker>.<account>.workers.dev/`: `scripts/wisp-worker.js` as a
+  Cloudflare Worker, for a browser on any device and no machine of yours.
+  In Cloudflare's dashboard, create a Worker, replace its code with the file
+  and deploy, then set a variable `ORIGINS` to the page's origin (e.g.
+  `https://<user>.github.io`). Workers cannot connect to sites hosted on
+  Cloudflare (the guest sees a reset), and the free plan has a daily request
+  limit.
 
 #### Sharing a folder
 
