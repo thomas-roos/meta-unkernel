@@ -42,9 +42,10 @@ machine/unkernel`) also puts Doom in every image: GZDoom (GPL) from
 Freedoom Phase 1 as its game data (BSD; no commercial WAD). It renders with
 GLES through Mesa's virgl driver on unkernel's virtio-gpu, whose renderer runs
 on the page's WebGL2, at the display's resolution (fragment `unkernel/gzdoom`:
-Mesa with virgl only, no LLVM; SDL2 on KMS). Boot with the page's GL option
-and run `gzdoom`. The GitHub Pages image is `unkernel-image-demo` from this
-configuration (65 MB).
+Mesa with virgl only, no LLVM; GZDoom's SDL2 through sdl2-compat on SDL3, on
+KMS, with a patch that makes SDL scan out in a format the display plane
+takes). Boot with the page's GL option and run `gzdoom`. The GitHub Pages
+image is `unkernel-image-demo` from this configuration (65 MB).
 
 Results in `tmp/deploy/images/unkernel/`:
 

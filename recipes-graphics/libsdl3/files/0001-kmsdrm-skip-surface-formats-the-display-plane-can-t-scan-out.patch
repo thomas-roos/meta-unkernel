@@ -1,0 +1,80 @@
+From 8f13b78ccb3f91db78d89384ae82a3ede08e33dc Mon Sep 17 00:00:00 2001
+From: tro <thomas@exein.io>
+Date: Thu, 10 Dec 2026 10:05:33 +0100
+Subject: [PATCH] kmsdrm: Skip surface formats the display plane can't scan out
+
+KMSDRM_CreateSurfaces() takes the first format in its list that GBM
+supports for scanout and rendering, ARGB8888 first. GBM can support a
+format the display plane can't scan out: on virtio-gpu (virgl), GBM takes
+ARGB8888, but the primary plane takes only XRGB8888. The kernel then
+rejects every frame ("Invalid pixel format AR24" in the atomic check,
+EINVAL from drmModeSetCrtc() and EBUSY page flips on the legacy path), and
+nothing is shown.
+
+Skip formats the display plane doesn't list, so the search goes on to one
+it can scan out (XRGB8888 there). Ask for universal planes on the legacy
+path too, so the primary plane can be found there as well; it doesn't
+change legacy modesetting. If the plane is unknown, keep the old behavior.
+
+Upstream-Status: Pending
+Signed-off-by: tro <thomas@exein.io>
+---
+ src/video/kmsdrm/SDL_kmsdrmvideo.c | 28 ++++++++++++++++++++++++++++
+ 1 file changed, 28 insertions(+)
+
+diff --git a/src/video/kmsdrm/SDL_kmsdrmvideo.c b/src/video/kmsdrm/SDL_kmsdrmvideo.c
+index ca2c360..d3233cb 100644
+--- a/src/video/kmsdrm/SDL_kmsdrmvideo.c
++++ b/src/video/kmsdrm/SDL_kmsdrmvideo.c
+@@ -1547,6 +1547,12 @@ static bool KMSDRM_GBMInit(SDL_VideoDevice *_this, SDL_DisplayData *dispdata)
+     }
+ 
+     viddata->is_atomic = set_client_atomic_caps(viddata->drm_fd);
++    if (!viddata->is_atomic) {
++        /* Without atomic, still ask for universal planes: they don't change
++           legacy modesetting, but let us find the primary plane and check
++           which formats it can scan out. */
++        KMSDRM_drmSetClientCap(viddata->drm_fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
++    }
+ 
+     // Set the FD as current DRM master.
+     KMSDRM_drmSetMaster(viddata->drm_fd);
+@@ -1766,6 +1772,23 @@ static void KMSDRM_DirtySurfaces(SDL_Window *window)
+     SDL_SendWindowEvent(window, SDL_EVENT_WINDOW_RESIZED, mode.hdisplay, mode.vdisplay);
+ }
+ 
++/* Can the plane scan out buffers of this format? GBM may support a format
++   for scanout (e.g. ARGB8888) that the plane itself doesn't (virtio-gpu's
++   primary plane takes only XRGB8888). If we don't know the plane, let the
++   driver decide, as before. */
++static bool KMSDRM_PlaneSupportsFormat(const KMSDRM_plane *plane, uint32_t format)
++{
++    if (!plane || !plane->plane) {
++        return true;
++    }
++    for (uint32_t i = 0; i < plane->plane->count_formats; i++) {
++        if (plane->plane->formats[i] == format) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ /* This determines the size of the fb, which comes from the GBM surface
+    that we create here. */
+ bool KMSDRM_CreateSurfaces(SDL_VideoDevice *_this, SDL_Window *window)
+@@ -1826,6 +1849,11 @@ bool KMSDRM_CreateSurfaces(SDL_VideoDevice *_this, SDL_Window *window)
+             continue;  // try the next one.
+         }
+ 
++        if (!KMSDRM_PlaneSupportsFormat(dispdata->display_plane, surface_fmt)) {
++            SDL_LogWarn(SDL_LOG_CATEGORY_VIDEO, "KMSDRM: GBM_FORMAT_%s is not supported by the display plane.", gbm_formats[i].name);
++            continue;  // try the next one.
++        }
++
+         tried_setting_format = true;
+ 
+         /* The KMSDRM backend doesn't always set the mode the higher-level code in
+-- 
+2.56.1
+
