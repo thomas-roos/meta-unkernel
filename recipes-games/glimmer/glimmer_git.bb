@@ -8,7 +8,7 @@ LIC_FILES_CHKSUM = "file://LICENSE;md5=59530bdf33659b29e73d4adb9f9f6552"
 
 # The unkernel commit linux-unkernel builds.
 SRC_URI = "git://github.com/pithings/unkernel;protocol=https;branch=main"
-SRCREV = "e33fa0cd7c874eda0f3d586eb58832b14ccea7b1"
+SRCREV = "8c60aa603a3e57e385b2abc7217702faf9a6cf81"
 PV = "0.3.0+git"
 
 COMPATIBLE_MACHINE = "^unkernel$"
