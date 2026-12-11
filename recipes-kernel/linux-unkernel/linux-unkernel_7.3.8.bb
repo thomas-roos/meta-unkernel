@@ -11,7 +11,7 @@ LIC_FILES_CHKSUM = "file://COPYING;md5=6bc538ed5bd9a7fc9398086aedcd7e46"
 # unkernel's repository: its arch/wasm series, kwemu, fake-llvm and bundle.mjs.
 # Keep it at the commit of the npm release the recipes use (UNKERNEL_NPM_VERSION
 # and unkernel-web's UNKERNEL_VERSION end in its short hash).
-UNKERNEL_SRCREV = "e33fa0cd7c874eda0f3d586eb58832b14ccea7b1"
+UNKERNEL_SRCREV = "8c60aa603a3e57e385b2abc7217702faf9a6cf81"
 SRC_URI += "\
     git://github.com/pithings/unkernel;protocol=https;branch=main;name=unkernel;destsuffix=unkernel \
 "
@@ -28,8 +28,8 @@ SRC_URI += "\
 SRC_URI[linux.sha256sum] = "92e118f37ec9971bb20f91144cc5907fac4af7899f60109681ce2462e0e22eec"
 # The base initramfs comes from this release (KW_ABI_VERSION 6, as at
 # UNKERNEL_SRCREV). Same version as unkernel-web.
-UNKERNEL_NPM_VERSION = "0.3.0-261208-e33fa0c"
-SRC_URI[npm.sha256sum] = "0b150f2c66cba963174b7a90ff82a08b4a1e536b022313e19a893f5f78a24926"
+UNKERNEL_NPM_VERSION = "0.3.0-261211-8c60aa6"
+SRC_URI[npm.sha256sum] = "8171889657a74a951d824f1bc9ab8b0347b3f124aa313a3cf4f6acd64ec75a74"
 
 S = "${UNPACKDIR}/linux-${PV}"
 B = "${WORKDIR}/build"
