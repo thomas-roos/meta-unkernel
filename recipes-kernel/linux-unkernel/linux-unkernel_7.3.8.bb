@@ -2,34 +2,27 @@ SUMMARY = "unkernel's Linux kernel (WebAssembly)"
 DESCRIPTION = "Linux ${PV} with unkernel's arch/wasm patches, configured \
 with kw_defconfig plus the fragments in UNKERNEL_KERNEL_FRAGMENTS, linked \
 with kwemu (unkernel's aarch64 user mode). Deploys vmlinux.wasm (wasm64), vmlinux32.wasm (32-bit memory) and \
-unkernel.wasm: vmlinux32.wasm bundled with the base initramfs of unkernel's \
-npm release, which boots with `npx unkernel unkernel.wasm`."
+unkernel.wasm: vmlinux32.wasm bundled with unkernel's base initramfs and \
+data disk template (built here from the same tree), which boots with \
+`npx unkernel unkernel.wasm`."
 HOMEPAGE = "https://github.com/pithings/unkernel"
-LICENSE = "GPL-2.0-only & MIT"
+LICENSE = "GPL-2.0-only AND MIT"
 LIC_FILES_CHKSUM = "file://COPYING;md5=6bc538ed5bd9a7fc9398086aedcd7e46"
 
-# unkernel's repository: its arch/wasm series, kwemu, fake-llvm and bundle.mjs.
-# Keep it at the commit of the npm release the recipes use (UNKERNEL_NPM_VERSION
-# and unkernel-web's UNKERNEL_VERSION end in its short hash).
-UNKERNEL_SRCREV = "8c60aa603a3e57e385b2abc7217702faf9a6cf81"
-SRC_URI += "\
-    git://github.com/pithings/unkernel;protocol=https;branch=main;name=unkernel;destsuffix=unkernel \
-"
-SRCREV_unkernel = "${UNKERNEL_SRCREV}"
-UNKERNEL_SRC = "${UNPACKDIR}/unkernel"
+require unkernel-src.inc
 
 # unkernel's kernel/build.sh LINUX_BASE is the v7.3.8 tag; its arch/wasm
 # series applies on top (unkernel_kernel_patches).
 SRC_URI += "\
     https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-${PV}.tar.xz;name=linux \
-    https://registry.npmjs.org/unkernel/-/unkernel-${UNKERNEL_NPM_VERSION}.tgz;subdir=unkernel-npm;name=npm \
-    file://tools/rebundle.mjs \
+    ${BUSYBOX_STATIC_URL};name=busybox;unpack=0 \
 "
 SRC_URI[linux.sha256sum] = "92e118f37ec9971bb20f91144cc5907fac4af7899f60109681ce2462e0e22eec"
-# The base initramfs comes from this release (KW_ABI_VERSION 6, as at
-# UNKERNEL_SRCREV). Same version as unkernel-web.
-UNKERNEL_NPM_VERSION = "0.3.0-261211-8c60aa6"
-SRC_URI[npm.sha256sum] = "8171889657a74a951d824f1bc9ab8b0347b3f124aa313a3cf4f6acd64ec75a74"
+# The base initramfs's busybox: guest/base/pins.sh at UNKERNEL_SRCREV (its
+# build finds it in vendor/downloads and fetches nothing).
+BUSYBOX_STATIC_APK = "busybox-static-1.37.0-r32.apk"
+BUSYBOX_STATIC_URL = "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/${BUSYBOX_STATIC_APK}"
+SRC_URI[busybox.sha256sum] = "677be92640c267bb276d96701dbda9c771fcfea7a08a8b7b43d3b2c67e520834"
 
 S = "${UNPACKDIR}/linux-${PV}"
 B = "${WORKDIR}/build"
@@ -40,9 +33,11 @@ UNKERNEL_KERNEL_FRAGMENTS ??= ""
 # Extra make arguments for the kernel build (e.g. PAHOLE=).
 UNKERNEL_MAKE_ARGS ??= ""
 
-DEPENDS = "unkernel-llvm-native zig-bin-native nodejs-bin-native binaryen-bin-native \
-           bc-native bison-native flex-native openssl-native elfutils-native zlib-native"
-INHIBIT_DEFAULT_DEPS = "1"
+DEPENDS += "unkernel-llvm-native zig-bin-native nodejs-bin-native binaryen-bin-native \
+           bc-native bison-native flex-native openssl-native elfutils-native zlib-native \
+           e2fsprogs-native"
+# nooelint: oelint.vars.valuequoted - bitbake master reads it as a boolean
+INHIBIT_DEFAULT_DEPS = True
 
 inherit deploy nopackages python3native
 PACKAGE_ARCH = "${MACHINE_ARCH}"
@@ -130,10 +125,18 @@ do_compile() {
 		(cd ${UNKERNEL_SRC} && zig build -Dkwemu-jit=true -Dkwemu-atomics=true --prefix ${B}/kwemu-smp)
 		kw_make O=${B}/smp KWEMU=${B}/kwemu-smp/lib/libkwemu.a vmlinux
 		wasm-opt ${B}/smp/vmlinux -g --memory64-lowering --table64-lowering -O2 -o ${B}/smp/vmlinux32.wasm
-		smp="--smp ${B}/smp/vmlinux32.wasm"
+		smp="--smp ${B}/smp/vmlinux32.wasm --smp-patch ${B}/smp/up.kwpatch"
 	fi
-	node ${UNPACKDIR}/tools/rebundle.mjs ${UNKERNEL_SRC}/kernel/tools/bundle.mjs \
-		${UNPACKDIR}/unkernel-npm/package/dist/unkernel.wasm ${B}/vmlinux32.wasm -o ${B}/unkernel.wasm $smp
+	# kernel/build.sh datadisk and base, then its bundle_base. The base
+	# initramfs without the kernel tests and the Debian guest's Vulkan and
+	# VA drivers (KW_RELEASE=1, KW_VK=0, KW_VA=0), which these images do not
+	# use; the guest tools are built with zig for aarch64-linux-musl.
+	install -D -m 0644 ${UNPACKDIR}/${BUSYBOX_STATIC_APK} ${UNKERNEL_SRC}/vendor/downloads/${BUSYBOX_STATIC_APK}
+	JOBS=1 KW_BUILD=${B}/kw ${UNKERNEL_SRC}/kernel/build.sh datadisk
+	KW_BUILD=${B}/kw KW_RELEASE=1 KW_VK=0 KW_VA=0 ${UNKERNEL_SRC}/guest/base/build.sh
+	node ${UNKERNEL_SRC}/kernel/tools/bundle.mjs ${B}/vmlinux32.wasm ${B}/kw/initramfs/base.cpio \
+		-o ${B}/unkernel.wasm --cmdline "console=hvc0 rdinit=/init" --no-gzip \
+		--datadisk ${B}/kw/disk/kwdata.kwsparse.gz $smp
 }
 
 do_deploy() {

@@ -11,9 +11,10 @@ S = "${UNPACKDIR}/node-v${PV}-linux-x64"
 # unkernel's tools need nothing else (no npm).
 COMPATIBLE_HOST = "x86_64.*-linux"
 inherit native
-INHIBIT_SYSROOT_STRIP = "1"
-do_configure[noexec] = "1"
-do_compile[noexec] = "1"
+# nooelint: oelint.vars.valuequoted - bitbake master reads it as a boolean
+INHIBIT_SYSROOT_STRIP = True
+do_configure[noexec] = True
+do_compile[noexec] = True
 
 do_install() {
 	install -D -m 0755 ${S}/bin/node ${D}${bindir}/node

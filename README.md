@@ -16,11 +16,11 @@ with GZDoom, 65 MB): run `gzdoom`.
 ## Build
 
 Everything is declared in `bitbake-setup.conf.json`: layers pinned by SHA
-(wrynose), fragments, no wrapper scripts, no containers.
+(Yocto master), fragments, no wrapper scripts, no containers.
 
 ```sh
 # one-time: bitbake-setup from the pinned bitbake branch
-git clone -q --depth 1 -b 2.18 https://git.openembedded.org/bitbake ~/git/bitbake
+git clone -q --depth 1 -b master https://git.openembedded.org/bitbake ~/git/bitbake
 
 # create the build directory (fetches the pinned layers)
 ~/git/bitbake/bin/bitbake-setup --setting default top-dir-prefix ~/git/meta-unkernel-build \
@@ -51,14 +51,14 @@ Results in `tmp/deploy/images/unkernel/`:
 
 - `<image>-unkernel.rootfs.erofs`: the root disk (erofs with zstd), also as
   `.ext4`;
-- `unkernel-kernel/unkernel.wasm`: the kernel, bundled with the base
-  initramfs of unkernel's npm release (also `vmlinux.wasm`,
+- `unkernel-kernel/unkernel.wasm`: the kernel, bundled with unkernel's base
+  initramfs, built from the same tree (also `vmlinux.wasm`,
   `vmlinux32.wasm`, `.config`);
 - `unkernel-web/`: the browser page (see below).
 
 The configuration enables the fragments `machine/unkernel` (`MACHINE`),
-`distro/poky-altcfg` (`DISTRO`, systemd), `core/yocto/sstate-mirror-cdn`,
-and `core/yocto/root-login-with-empty-password` (development images only).
+`distro/poky-altcfg` (`DISTRO`, systemd), `oe-core/yocto/sstate-mirror-cdn`,
+and `oe-core/yocto/root-login-with-empty-password` (development images only).
 Change them with `bitbake-config-build` in the build directory, e.g.
 `bitbake-config-build disable-fragment ...`.
 
@@ -99,10 +99,11 @@ data disk's writes in memory.
 
 ![GZDoom with Freedoom at 1280x720, in GL on the page's WebGL2, above the terminal](docs/images/gzdoom.png)
 
-Every image build also deploys `unkernel-web`: unkernel's browser SDK (from
-its npm package, checksummed in the recipe) with this layer's kernel
-(`UNKERNEL_WEB_KERNEL = ""` keeps unkernel's released one), xterm.js and a
-page that boots the image.
+Every image build also deploys `unkernel-web`: unkernel's browser SDK (built
+from unkernel's tree at `UNKERNEL_SRCREV`; its build tools come from
+`files/npm-shrinkwrap.json`, its GL renderer and Vulkan translator from the
+0.3.0 npm release) with this layer's kernel, xterm.js and a page that boots
+the image.
 Serve the deploy directory with HTTP Range support and open the page:
 
 ```sh
@@ -227,12 +228,13 @@ The image must not contain kwbox or `/usr/lib/kw`; unkernel overlays its own.
 ## The kernel (`linux-unkernel`)
 
 Linux 7.3.8 from kernel.org with unkernel's arch/wasm series, from its git
-tree at `UNKERNEL_SRCREV`, the commit of the npm release the recipes use (the
-kernel and the SDK must match), configured with upstream's `kw_defconfig`.
+tree at `UNKERNEL_SRCREV` (`unkernel-src.inc`, a commit on unkernel's main;
+`unkernel-web` builds the SDK from the same commit, since the kernel and the
+SDK must match), configured with upstream's `kw_defconfig`.
 `UNKERNEL_SMP = "1"` (the default) also builds the SMP kernel
-(`kw_smp.config`, kwemu with atomics). `rebundle.mjs` bundles the kernel with
-the npm release's base initramfs and data disk template, and the SMP kernel
-as the UP-to-SMP patch.
+(`kw_smp.config`, kwemu with atomics). The recipe builds unkernel's base
+initramfs and data disk template from the same tree and bundles them with the
+kernel, and the SMP kernel as the UP-to-SMP patch (upstream's `bundle.mjs`).
 
 For a bbappend: patches in `SRC_URI` apply on top of unkernel's series,
 `UNKERNEL_KERNEL_FRAGMENTS` names config fragments (`files/config/<name>.config`)
@@ -246,7 +248,8 @@ Binaryen and Node.js.
 
 ## Not done yet
 
-- Building the base initramfs (taken from unkernel's npm release).
+- Building the GL renderer (emscripten) and the Vulkan translator (cargo,
+  wasm32) of the SDK: taken from the 0.3.0 npm release.
 
 ## License
 
