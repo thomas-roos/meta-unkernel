@@ -47,6 +47,10 @@ KMS, with a patch that makes SDL scan out in a format the display plane
 takes). Boot with the page's GL option and run `gzdoom`. The GitHub Pages
 image is `unkernel-image-demo` from this configuration (65 MB).
 
+The configuration `tiny` (`... bitbake-setup.conf.json tiny machine/unkernel`)
+is the other end: `bitbake unkernel-image-tiny` with `DISTRO =
+"unkernel-tiny"`. See [Tiny](#tiny).
+
 Results in `tmp/deploy/images/unkernel/`:
 
 - `<image>-unkernel.rootfs.erofs`: the root disk (erofs with zstd), also as
@@ -204,6 +208,38 @@ in its name and `image.txt` names it; the page reads that, and checks the
 image's ranges by size only (GitHub Pages' edge nodes serve one file with
 ETags a second apart, unkernel#239).
 
+## Tiny
+
+`DISTRO = "unkernel-tiny"` boots to a shell from about 1.3 MB of compressed
+downloads:
+
+| | gzipped |
+|---|---|
+| `unkernel-web/unkernel.wasm` | 719 kB |
+| `unkernel-image-tiny-unkernel.rootfs.cpio.gz` | 380 kB |
+| `unkernel-web/unkernel.mjs` | 99 kB |
+| xterm.js | 70 kB |
+
+- The image is an initramfs: one static busybox (musl) and
+  `unkernel-tiny-init` (inittab, profile, the root user). No disk, overlay,
+  `user`, sudo or kwbox, so the SDK's `exec()`, `spawn()` and mounts do not
+  work in it.
+- The kernel starts from `allnoconfig` plus `files/config/tiny.config`: no
+  network, block devices, disk file systems, graphics or sound; one CPU, so the
+  page needs no cross-origin isolation. No base initramfs is bundled
+  (`UNKERNEL_BASE = "0"`).
+- `unkernel-web-tiny` replaces `unkernel-web`: the part of the SDK that a
+  terminal needs, and a page that boots the image. Any static server will do:
+
+  ```sh
+  cd tmp/deploy/images/unkernel && python3 -m http.server
+  # http://127.0.0.1:8000/unkernel-web/
+  ```
+
+For an image of your own, `require recipes-core/images/unkernel-image-tiny.bb`
+and add packages to `IMAGE_INSTALL`; a dynamically linked program brings the
+shared musl with it. Scripts in `/etc/profile.d` run at the login.
+
 ## What the machine does
 
 - Tune: cortexa57 (armv8-a with CRC). unkernel's JIT has no SVE, PAC, BTI or
@@ -237,8 +273,9 @@ initramfs and data disk template from the same tree and bundles them with the
 kernel, and the SMP kernel as the UP-to-SMP patch (upstream's `bundle.mjs`).
 
 For a bbappend: patches in `SRC_URI` apply on top of unkernel's series,
+`UNKERNEL_DEFCONFIG` is the config to start from (`kw_defconfig`),
 `UNKERNEL_KERNEL_FRAGMENTS` names config fragments (`files/config/<name>.config`)
-merged after `kw_defconfig` (an option the merge drops fails `do_configure`),
+merged after it (an option the merge drops fails `do_configure`),
 and `UNKERNEL_MAKE_ARGS` passes extra make arguments.
 
 The toolchain is built too: `unkernel-llvm-native` (LLVM 22.1.8's clang and

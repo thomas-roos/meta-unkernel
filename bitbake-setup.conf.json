@@ -118,6 +118,21 @@
                         ]
                     }
                 }
+            },
+            {
+                "name": "tiny",
+                "description": "The smallest: unkernel-image-tiny, a static busybox in an initramfs on a minimal kernel (DISTRO unkernel-tiny)",
+                "bb-layers": [
+                    "openembedded-core/meta"
+                ],
+                "bb-layers-file-relative": [
+                    "."
+                ],
+                "oe-fragments": [
+                    "oe-core/yocto/sstate-mirror-cdn",
+                    "distro/unkernel-tiny",
+                    "machine/unkernel"
+                ]
             }
         ]
     }
