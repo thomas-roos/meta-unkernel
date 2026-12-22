@@ -1,6 +1,6 @@
 {
     "version": "1.0",
-    "description": "unkernel: Linux compiled to WebAssembly. Wrynose, pinned to SHAs.",
+    "description": "unkernel: Linux compiled to WebAssembly. Yocto master, pinned to SHAs.",
     "sources": {
         "bitbake": {
             "git-remote": {
@@ -9,8 +9,8 @@
                         "uri": "git://git.openembedded.org/bitbake;protocol=https"
                     }
                 },
-                "branch": "2.18",
-                "rev": "6e260eb6ab1631607ea414d9ff8ede1155faa5d9"
+                "branch": "master",
+                "rev": "0dd44b5d62e9a820eb0a672c85a65777b5dcca28"
             }
         },
         "openembedded-core": {
@@ -20,8 +20,8 @@
                         "uri": "git://git.openembedded.org/openembedded-core;protocol=https"
                     }
                 },
-                "branch": "wrynose",
-                "rev": "1dc4b90903b014a610c753ce0cc65b343a17796b"
+                "branch": "master",
+                "rev": "def7a72e6c33688619f567049194f6808b5849c8"
             },
             "path": "openembedded-core"
         },
@@ -32,8 +32,8 @@
                         "uri": "git://git.yoctoproject.org/meta-yocto;protocol=https"
                     }
                 },
-                "branch": "wrynose",
-                "rev": "e941c69844c28fc40c4f149251f7281207525abe"
+                "branch": "master",
+                "rev": "723daa0e4d7d71ab5125bddccc710998bf04f8e2"
             },
             "path": "meta-yocto"
         },
@@ -44,8 +44,8 @@
                         "uri": "git://git.openembedded.org/meta-openembedded;protocol=https"
                     }
                 },
-                "branch": "wrynose",
-                "rev": "e720cf76b3437f106682805e21e9dfcd0558d6ea"
+                "branch": "master",
+                "rev": "27c62307166e9d74a45f23c1191cc5757fccee18"
             },
             "path": "meta-openembedded"
         },
@@ -56,8 +56,8 @@
                         "uri": "https://github.com/thomas-roos/meta-doom.git"
                     }
                 },
-                "branch": "wrynose",
-                "rev": "c6eeb14ed81c958118e17e60a16b0027e4abbe05"
+                "branch": "master",
+                "rev": "9a8b3c2dcb9ea1924125f5501dc74f5a9c9052f0"
             },
             "path": "meta-doom"
         }
@@ -76,8 +76,8 @@
                     "."
                 ],
                 "oe-fragments": [
-                    "core/yocto/sstate-mirror-cdn",
-                    "core/yocto/root-login-with-empty-password",
+                    "oe-core/yocto/sstate-mirror-cdn",
+                    "oe-core/yocto/root-login-with-empty-password",
                     "distro/poky-altcfg"
                 ],
                 "oe-fragments-one-of": {
@@ -104,8 +104,8 @@
                     "."
                 ],
                 "oe-fragments": [
-                    "core/yocto/sstate-mirror-cdn",
-                    "core/yocto/root-login-with-empty-password",
+                    "oe-core/yocto/sstate-mirror-cdn",
+                    "oe-core/yocto/root-login-with-empty-password",
                     "distro/poky-altcfg",
                     "unkernel/gzdoom"
                 ],

@@ -9,7 +9,7 @@ EXTRA_USERS_PARAMS:append = " useradd -m -s /bin/sh -G video,input,audio user; u
 
 # /usr/lib/kw-image: an id that changes with every image, so unkernel knows
 # when to reset a saved overlay.
-ROOTFS_POSTPROCESS_COMMAND += "unkernel_image_id;"
+ROOTFS_POSTPROCESS_COMMAND += "unkernel_image_id"
 unkernel_image_id() {
 	echo "${IMAGE_NAME}" > ${IMAGE_ROOTFS}${libdir}/kw-image
 }
