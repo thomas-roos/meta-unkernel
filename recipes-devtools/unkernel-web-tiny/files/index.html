@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>unkernel tiny</title>
+<link rel="stylesheet" href="xterm/xterm.css">
+<script src="xterm/xterm.js"></script>
+<script src="xterm/addon-fit.js"></script>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b1020; }
+  #term { height: 100%; box-sizing: border-box; padding: 8px; }
+</style>
+</head>
+<body>
+<div id="term"></div>
+<script type="module">
+import { createKernel } from "./unkernel.mjs";
+// ?image=<url>: the initramfs, default this build's unkernel-image-tiny.
+const image = new URLSearchParams(location.search).get("image") || "../unkernel-image-tiny-unkernel.rootfs.cpio.gz";
+const term = new Terminal({ fontSize: 14, theme: { background: "#0b1020" } }), fit = new FitAddon.FitAddon();
+term.loadAddon(fit);
+term.open(document.getElementById("term"));
+fit.fit();
+const vm = await createKernel({
+  initrd: image,
+  memoryMiB: 64,
+  consoleSize: { cols: term.cols, rows: term.rows },
+  onOutput: (bytes) => term.write(bytes),
+}).catch((e) => { term.write(`${e.message}\r\n`); throw e; });
+term.onData((d) => vm.write(d));
+addEventListener("resize", () => { fit.fit(); vm.resize(term.cols, term.rows); });
+vm.exited.then(({ kind }) => term.write(`\r\nThe machine stopped (${kind}). Reload to boot again.\r\n`));
+term.focus();
+</script>
+</body>
+</html>

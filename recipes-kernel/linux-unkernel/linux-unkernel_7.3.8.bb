@@ -16,6 +16,7 @@ require unkernel-src.inc
 SRC_URI += "\
     https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-${PV}.tar.xz;name=linux \
     ${BUSYBOX_STATIC_URL};name=busybox;unpack=0 \
+    file://config \
 "
 SRC_URI[linux.sha256sum] = "92e118f37ec9971bb20f91144cc5907fac4af7899f60109681ce2462e0e22eec"
 # The base initramfs's busybox: guest/base/pins.sh at UNKERNEL_SRCREV (its
@@ -27,11 +28,20 @@ SRC_URI[busybox.sha256sum] = "677be92640c267bb276d96701dbda9c771fcfea7a08a8b7b43
 S = "${UNPACKDIR}/linux-${PV}"
 B = "${WORKDIR}/build"
 
+# The config to start from.
+UNKERNEL_DEFCONFIG ?= "kw_defconfig"
 # Config fragments (files/config/<name>.config, e.g. from a bbappend),
-# merged after kw_defconfig. Empty: upstream's kw_defconfig as it is.
+# merged after UNKERNEL_DEFCONFIG. Empty: upstream's config as it is.
 UNKERNEL_KERNEL_FRAGMENTS ??= ""
 # Extra make arguments for the kernel build (e.g. PAHOLE=).
 UNKERNEL_MAKE_ARGS ??= ""
+# kwemu's build options: the JIT tier; e.g. -Dlib-optimize=ReleaseSmall.
+UNKERNEL_KWEMU_ARGS ?= "-Dkwemu-jit=true"
+# wasm-opt's: -g keeps the function names (for profiles and traces).
+UNKERNEL_WASM_OPT ?= "-g -O2"
+# "0": no base initramfs or data disk in unkernel.wasm: it is the kernel
+# alone, for images that are an initramfs themselves.
+UNKERNEL_BASE ?= "1"
 
 DEPENDS += "unkernel-llvm-native zig-bin-native nodejs-bin-native binaryen-bin-native \
            bc-native bison-native flex-native openssl-native elfutils-native zlib-native \
@@ -100,10 +110,10 @@ do_configure() {
 	for t in clang ld.lld lld wasm-ld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-ranlib llvm-readelf llvm-strip; do
 		ln -sf ${UNKERNEL_LLVM}/$t ${B}/toolchain/$t
 	done
-	kw_config ${B} kw_defconfig
+	kw_config ${B} ${UNKERNEL_DEFCONFIG}
 	if [ "${UNKERNEL_SMP}" = 1 ]; then
 		install -d ${B}/smp
-		kw_config ${B}/smp kw_defconfig kw_smp.config
+		kw_config ${B}/smp ${UNKERNEL_DEFCONFIG} kw_smp.config
 	fi
 }
 
@@ -117,15 +127,19 @@ do_compile() {
 	export KBUILD_BUILD_VERSION=1
 	# kwemu, as kernel/build.sh kwemu_obj (with the JIT tier; atomics for SMP).
 	export ZIG_GLOBAL_CACHE_DIR=${B}/zig-global-cache ZIG_LOCAL_CACHE_DIR=${B}/zig-cache
-	(cd ${UNKERNEL_SRC} && zig build -Dkwemu-jit=true --prefix ${B}/kwemu)
+	(cd ${UNKERNEL_SRC} && zig build ${UNKERNEL_KWEMU_ARGS} --prefix ${B}/kwemu)
 	kw_make vmlinux
-	wasm-opt ${B}/vmlinux -g --memory64-lowering --table64-lowering -O2 -o ${B}/vmlinux32.wasm
+	wasm-opt ${B}/vmlinux --memory64-lowering --table64-lowering ${UNKERNEL_WASM_OPT} -o ${B}/vmlinux32.wasm
 	smp=""
 	if [ "${UNKERNEL_SMP}" = 1 ]; then
-		(cd ${UNKERNEL_SRC} && zig build -Dkwemu-jit=true -Dkwemu-atomics=true --prefix ${B}/kwemu-smp)
+		(cd ${UNKERNEL_SRC} && zig build ${UNKERNEL_KWEMU_ARGS} -Dkwemu-atomics=true --prefix ${B}/kwemu-smp)
 		kw_make O=${B}/smp KWEMU=${B}/kwemu-smp/lib/libkwemu.a vmlinux
-		wasm-opt ${B}/smp/vmlinux -g --memory64-lowering --table64-lowering -O2 -o ${B}/smp/vmlinux32.wasm
+		wasm-opt ${B}/smp/vmlinux --memory64-lowering --table64-lowering ${UNKERNEL_WASM_OPT} -o ${B}/smp/vmlinux32.wasm
 		smp="--smp ${B}/smp/vmlinux32.wasm --smp-patch ${B}/smp/up.kwpatch"
+	fi
+	if [ "${UNKERNEL_BASE}" != 1 ]; then
+		cp ${B}/vmlinux32.wasm ${B}/unkernel.wasm
+		return
 	fi
 	# kernel/build.sh datadisk and base, then its bundle_base. The base
 	# initramfs without the kernel tests and the Debian guest's Vulkan and
