@@ -1,0 +1,431 @@
+From: Thomas Roos <thomas@roosesweb.de>
+Subject: [PATCH] wasm: kwprog: programs for Linux
+
+Their calls are any system call; the rest is up to the carrier.
+On top of kwprog by Pooya Parsa: https://github.com/pithings/unkernel/pull/470
+
+Upstream-Status: Pending
+---
+diff --git a/arch/wasm/include/asm/kwprog.h b/arch/wasm/include/asm/kwprog.h
+index a0841be..eb400aa 100644
+--- a/arch/wasm/include/asm/kwprog.h
++++ b/arch/wasm/include/asm/kwprog.h
+@@ -13,11 +13,15 @@ struct pt_regs;
+ struct kw_cpu;
+ 
+ #ifdef CONFIG_KWPROG
+-/* KWPROG_IOC_RUN gave current a program: it runs no arm64 code while it has that. */
+-static inline bool kw_prog_pending(void)
++/* Is @current's program served now, and no arm64 code of its carrier's run (an upcall, a signal handler)? */
++bool kw_prog_serves(struct pt_regs *regs);
++/* KWPROG_IOC_RUN gave current a program. */
++static inline bool kw_prog_pending(struct pt_regs *regs)
+ {
+-	return unlikely(current->thread.prog);
++	return unlikely(current->thread.prog) && kw_prog_serves(regs);
+ }
++/* execve(): the program ends with the old image. False: it must not go on at all. */
++bool kw_prog_exec(void);
+ 
+ /*
+  * user_mode_loop(), interrupts disabled: one step for @current's program:
+@@ -25,11 +29,16 @@ static inline bool kw_prog_pending(void)
+  */
+ void kw_prog_serve(struct pt_regs *regs);
+ #else
+-static inline bool kw_prog_pending(void)
++static inline bool kw_prog_pending(struct pt_regs *regs)
+ {
+ 	return false;
+ }
+ 
++static inline bool kw_prog_exec(void)
++{
++	return true;
++}
++
+ static inline void kw_prog_serve(struct pt_regs *regs)
+ {
+ }
+diff --git a/arch/wasm/kernel/kwprog.c b/arch/wasm/kernel/kwprog.c
+index c0d7da4..8c0cc7b 100644
+--- a/arch/wasm/kernel/kwprog.c
++++ b/arch/wasm/kernel/kwprog.c
+@@ -271,6 +271,7 @@ static_assert(offsetof(struct kw_prog_chan, state) == 136);
+ static_assert(offsetof(struct kw_prog_chan, calls) == 176);
+ #define KW_PROG_LINKED		1
+ #define KW_PROG_EXITED		2	/* its last call is posted, or about to be */
++#define KW_PROG_UNWINDS		4	/* the kernel's: its process became another by execve() */
+ #define KW_PROG_DEAD		3	/* KW_PROG_DIED, if a call is under way */
+ /*
+  * Start program @id in a thread of the host's that has the kernel's memory,
+@@ -316,6 +317,9 @@ struct kw_prog {
+ 	u32 spin;
+ 	u32 spin_skip;
+ 	u32 spin_penalty;
++	bool upcalls;		/* KWPROG_RUN_UPCALLS */
++	bool up;		/* the carrier does the program's call */
++	bool interrupted;	/* this call may not wait: kw_prog_interrupted() */
+ 	unsigned long pc;	/* where the arm64 code entered the program, and its x1 to x8 */
+ 	u64 regs[8];
+ #ifdef CONFIG_SMP
+@@ -430,6 +434,78 @@ static void __noreturn kw_prog_kill(struct pt_regs *regs, int signo)
+ 	do_group_exit(signo);
+ }
+ 
++bool kw_prog_serves(struct pt_regs *regs)
++{
++	struct kw_prog *p = current->thread.prog;
++
++	/* A handler of the carrier's has another pc; one that starts over is at the SVC. */
++	return !p->upcalls ||
++	       (!p->up && (regs->user.pc == p->pc || regs->user.pc == p->pc - 4));
++}
++
++/*
++ * A program for Linux can only harm its own process, as any can. These would
++ * take the carrier's code, memory or handlers from under it, or have to give a
++ * child a program: it asks the carrier (KWPROG_UPCALL).
++ */
++static bool kw_prog_refused(long nr)
++{
++	switch (nr) {
++	case __NR_clone:
++	case __NR_clone3:
++	case __NR_exit:
++	case __NR_rt_sigreturn:
++	case __NR_rt_sigaction:
++	case __NR_rt_sigprocmask:
++	case __NR_sigaltstack:
++	case __NR_brk:
++	case __NR_mmap:
++	case __NR_munmap:
++	case __NR_mremap:
++	case __NR_mprotect:
++	case __NR_remap_file_pages:
++	case __NR_rseq:
++		return true;
++	}
++	return false;
++}
++
++/* Can @nr wait for long, so that a signal has to end it? */
++static bool kw_prog_waits(long nr)
++{
++	switch (nr) {
++	case __NR_read:
++	case __NR_write:
++	case __NR_openat:
++	case __NR_ppoll:
++	case __NR_epoll_pwait:
++	case __NR_wait4:
++	case __NR_nanosleep:
++	case __NR_clock_nanosleep:
++	case __NR_flock:
++	case __NR_fcntl:
++	case __NR_accept4:
++	case __NR_connect:
++	case __NR_sendto:
++	case __NR_recvfrom:
++	case __NR_sendmsg:
++	case __NR_recvmsg:
++		return true;
++	}
++	return false;
++}
++
++/*
++ * A signal's handler ran before the call, and the program does not know of it
++ * yet: a call that waits now could wait for ever.
++ */
++static bool kw_prog_interrupted(struct kw_prog *p, long nr)
++{
++	struct kwprog_args *a = page_address(p->window);
++
++	return p->upcalls && READ_ONCE(a->interrupt) && kw_prog_waits(nr);
++}
++
+ /*
+  * The calls the shim makes. Not every call can work for a program:
+  * execve() and rt_sigreturn() replace a register state that is not running,
+@@ -599,6 +675,24 @@ static void kw_prog_next(struct kw_prog *p, long ret)
+ 		kw_prog_answer(p, ret);
+ }
+ 
++/* flush_thread(): no way back from here on. */
++bool kw_prog_exec(void)
++{
++	struct kw_prog *p = current->thread.prog;
++
++	if (p && !p->upcalls)
++		return false;
++#ifdef CONFIG_SMP
++	/* The program waits for this upcall. Answered, its worker unwinds, and the host keeps that for the next one. */
++	if (p && p->up) {
++		WRITE_ONCE(p->chan->state, KW_PROG_UNWINDS);
++		kw_prog_next(p, 0);
++	}
++#endif
++	exit_thread(current);
++	return true;
++}
++
+ /* Is @p in another state than the task last knew? The task asks this before it sleeps. */
+ static bool kw_prog_changed(struct kw_prog *p)
+ {
+@@ -677,10 +771,25 @@ static void kw_prog_leave_serving(struct pt_regs *regs, struct kw_prog *p, int e
+ 	kw_prog_put(p);
+ }
+ 
++/* The program gets its EINTR for the signal. */
++static void kw_prog_heard(struct kw_prog *p)
++{
++	struct kwprog_args *a = page_address(p->window);
++
++	p->interrupted = false;
++	WRITE_ONCE(a->interrupt, 0);
++}
++
+ /* The call that was begun is done. */
+ static void kw_prog_done(struct pt_regs *regs, struct kw_prog *p)
+ {
+-	if (regs->user.pc == p->pc - 4) {
++	if (regs->user.pc == p->pc - 4 && p->interrupted) {
++		/* It would have waited. */
++		regs->user.pc = p->pc;
++		kw_prog_heard(p);
++		WRITE_ONCE(p->phase, KW_PROG_IDLE);
++		kw_prog_next(p, -EINTR);
++	} else if (regs->user.pc == p->pc - 4) {
+ 		/* The SVC again: x0 and x8 are set for it (signal.c). */
+ 		regs->user.pc = p->pc;
+ 		WRITE_ONCE(p->phase, KW_PROG_TAKEN);
+@@ -704,8 +813,6 @@ void kw_prog_serve(struct pt_regs *regs)
+ 
+ 	if (!p->task) {
+ 		p->task = current;
+-		p->pc = regs->user.pc;
+-		memcpy(p->regs, &regs->user.x[1], sizeof(p->regs));
+ 		/* None of its calls was done: the ioctl fails, with nothing changed. */
+ 		if (unlikely(p->lost)) {
+ 			kw_prog_leave_serving(regs, p, -ENOENT);
+@@ -715,9 +822,11 @@ void kw_prog_serve(struct pt_regs *regs)
+ 		 * Not in the ioctl: that holds its file, perhaps by a reference
+ 		 * that only an unchanged descriptor table makes safe (fdget()).
+ 		 */
+-		local_irq_enable();
+-		close_cloexec_files(current->files);
+-		local_irq_disable();
++		if (!p->upcalls) {
++			local_irq_enable();
++			close_cloexec_files(current->files);
++			local_irq_disable();
++		}
+ 	}
+ 	/* It moved on its way out of the call. */
+ 	if (p->phase == KW_PROG_BEGUN)
+@@ -756,10 +865,30 @@ void kw_prog_serve(struct pt_regs *regs)
+ 		if (!p->step)
+ 			kw_prog_take(p);
+ 		c = &kw_prog_calls_of(p)->call[p->step];
+-		if (!kw_prog_allowed(c->nr, c->args[1])) {
++		if (p->upcalls && c->nr == KWPROG_UPCALL) {
++			p->up = true;
++			memcpy(&regs->user.x[1], p->regs, sizeof(p->regs));
++			regs->user.x[0] = 1;
++			return;
++		}
++		if (p->upcalls ? kw_prog_refused(c->nr) : !kw_prog_allowed(c->nr, c->args[1])) {
+ 			kw_prog_next(p, -ENOSYS);
+ 			return;
+ 		}
++		/*
++		 * A handler of the carrier's ran before this call, and the program
++		 * has to hear of it before it waits, but not if it need not wait:
++		 * a shell's "read" starts over after EINTR, without what it has. So
++		 * the call is made with a signal pending. A mask to set would take
++		 * that back.
++		 */
++		p->interrupted = kw_prog_interrupted(p, c->nr);
++		if (p->interrupted && ((c->nr == __NR_ppoll && c->args[3]) ||
++				       (c->nr == __NR_epoll_pwait && c->args[4]))) {
++			kw_prog_heard(p);
++			kw_prog_next(p, -EINTR);
++			return;
++		}
+ 		regs->user.x[8] = c->nr;
+ 		for (int i = 0; i < ARRAY_SIZE(c->args); i++)
+ 			regs->user.x[i] = c->args[i];
+@@ -771,8 +900,13 @@ void kw_prog_serve(struct pt_regs *regs)
+ 
+ 	kw_charge_entry(cpu);
+ 	WRITE_ONCE(p->phase, KW_PROG_BEGUN);
++	if (p->interrupted)
++		set_thread_flag(TIF_SIGPENDING);
+ 	do_syscall(regs);
+ 	regs->cause = PT_CAUSE_NONE;
++	/* execve() */
++	if (unlikely(current->thread.prog != p))
++		return;
+ 	kw_prog_done(regs, p);
+ 	/* What came meanwhile, while the program goes on. */
+ 	if (kw_prog_slice_over(cpu))
+@@ -1070,7 +1204,7 @@ static int kw_prog_load(struct file *file, struct kw_prog_file *pf,
+  * Nor may anybody share the descriptors, some of which are closed, or (a
+  * vfork() child) the memory, which has the window.
+  */
+-static bool kw_prog_plain_process(void)
++static bool kw_prog_plain_process(bool handlers)
+ {
+ 	struct sighand_struct *sighand = current->sighand;
+ 	bool plain = true;
+@@ -1079,6 +1213,8 @@ static bool kw_prog_plain_process(void)
+ 	if (!thread_group_empty(current) || refcount_read(&sighand->count) != 1 ||
+ 	    atomic_read(&current->files->count) != 1 || READ_ONCE(current->vfork_done))
+ 		return false;
++	if (handlers)
++		return true;
+ 	spin_lock_irq(&sighand->siglock);
+ 	for (i = 0; i < _NSIG && plain; i++) {
+ 		__sighandler_t h = sighand->action[i].sa.sa_handler;
+@@ -1089,8 +1225,20 @@ static bool kw_prog_plain_process(void)
+ 	return plain;
+ }
+ 
++/*
++ * Where RUN returns to, with its registers. Taken in the call: on the way out
++ * of it a signal may put its handler's in their place.
++ */
++static void kw_prog_place(struct kw_prog *p)
++{
++	struct pt_regs *regs = current_pt_regs();
++
++	p->pc = regs->user.pc;
++	memcpy(p->regs, &regs->user.x[1], sizeof(p->regs));
++}
++
+ /* Start program @id in a thread of the host's, and serve it from the way back to user mode on. */
+-static int kw_prog_enter(struct kw_prog *p, u32 id)
++static int kw_prog_enter(struct kw_prog *p, u32 id, bool upcalls)
+ {
+ 	int err;
+ 
+@@ -1098,7 +1246,7 @@ static int kw_prog_enter(struct kw_prog *p, u32 id)
+ 		return -ENOENT;
+ 	if (p->started || current->thread.prog)
+ 		return -EBUSY;
+-	if (!kw_prog_plain_process())
++	if (!kw_prog_plain_process(upcalls))
+ 		return -EINVAL;
+ 	/* Interrupted, the ioctl starts over, and finds the thread on its way. */
+ 	if (list_empty(&p->serving)) {
+@@ -1127,11 +1275,24 @@ static int kw_prog_enter(struct kw_prog *p, u32 id)
+ 		return err == -ESTALE ? -EIO : err;
+ 	}
+ 	p->started = true;
++	p->upcalls = upcalls;
+ 	kref_get(&p->ref);
++	kw_prog_place(p);
+ 	current->thread.prog = p;	/* user_mode_loop() serves it */
+ 	return 0;
+ }
+ 
++/* The carrier did what the program asked for: answer, and serve it again. */
++static int kw_prog_resume(struct kw_prog *p, u32 id, long result)
++{
++	if (!p || p != current->thread.prog || p->id != id || !p->up)
++		return -EINVAL;
++	kw_prog_place(p);
++	p->up = false;
++	kw_prog_next(p, result);
++	return 0;
++}
++
+ static long kw_prog_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ {
+ 	struct kw_prog_file *pf = file->private_data;
+@@ -1157,11 +1318,14 @@ static long kw_prog_ioctl(struct file *file, unsigned int cmd, unsigned long arg
+ 	case KWPROG_IOC_RUN:
+ 		if (copy_from_user(&run, (void __user *)arg, sizeof(run)))
+ 			return -EFAULT;
+-		if (run.flags || memchr_inv(run.reserved, 0, sizeof(run.reserved)))
++		if ((run.flags & ~(KWPROG_RUN_UPCALLS | KWPROG_RUN_RESUME)) || memchr_inv(run.reserved, 0, sizeof(run.reserved)))
+ 			return -EINVAL;
+ 		if (mutex_lock_interruptible(&pf->lock))
+ 			return -ERESTARTSYS;
+-		ret = kw_prog_enter(pf->prog, run.id);
++		if (run.flags & KWPROG_RUN_RESUME)
++			ret = kw_prog_resume(pf->prog, run.id, run.result);
++		else
++			ret = kw_prog_enter(pf->prog, run.id, run.flags & KWPROG_RUN_UPCALLS);
+ 		mutex_unlock(&pf->lock);
+ 		return ret;
+ 	}
+diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
+index 84d5fc4..cd891c9 100644
+--- a/arch/wasm/kernel/process.c
++++ b/arch/wasm/kernel/process.c
+@@ -450,7 +450,7 @@ void flush_thread(void)
+ 	 * execve() under a WebAssembly program, by a tracer's doing (kwprog.c):
+ 	 * the program must not go on in the new process image, whatever its pc.
+ 	 */
+-	if (kw_prog_pending())
++	if (!kw_prog_exec())
+ 		force_fatal_sig(SIGKILL);
+ }
+ 
+diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
+index 81794a5..a1ddca1 100644
+--- a/arch/wasm/kernel/traps.c
++++ b/arch/wasm/kernel/traps.c
+@@ -294,7 +294,7 @@ static void a64_user_mode_loop(struct pt_regs *regs)
+ 			kw_park_user();
+ 
+ 		/* A WebAssembly program is in a thread of the host's: here are only its calls (kwprog.c). */
+-		if (kw_prog_pending()) {
++		if (kw_prog_pending(regs)) {
+ 			kw_prog_serve(regs);
+ 			continue;
+ 		}
+diff --git a/include/uapi/linux/kwprog.h b/include/uapi/linux/kwprog.h
+index 42b5d36..7871c56 100644
+--- a/include/uapi/linux/kwprog.h
++++ b/include/uapi/linux/kwprog.h
+@@ -43,7 +43,9 @@ struct kwprog_args {
+ 	__u32 envc;
+ 	__u32 env_len;		/* bytes of the envc strings */
+ 	__u32 cwd;		/* KWPROG_CWD_* */
+-	__u32 reserved[3];	/* 0 */
++	__u32 signals;		/* KWPROG_RUN_UPCALLS: a signal came that the program has not taken */
++	__u32 interrupt;	/* ... and that has ended no call yet: the next that could wait is EINTR */
++	__u32 reserved;		/* 0 */
+ 	char strings[];
+ };
+ 
+@@ -62,10 +64,24 @@ struct kwprog_args {
+ 
+ struct kwprog_run {
+ 	__u32 id;		/* in */
+-	__u32 flags;		/* in: 0 */
+-	__u32 reserved[6];	/* 0 */
++	__u32 flags;		/* in: KWPROG_RUN_* */
++	__s64 result;		/* in: KWPROG_RUN_RESUME: of the upcall */
++	__u32 reserved[4];	/* 0 */
+ };
+ 
++/*
++ * The program is one for Linux, whose carrier stays: it may make any system
++ * call but those that change the carrier's code, memory or handlers. RUN keeps
++ * the close-on-exec descriptors, takes a process with signal handlers, which
++ * run as in any other while the program goes on, and returns 1 when the program
++ * asks for something that the carrier has to do (KWPROG_UPCALL), as told in the
++ * window. The carrier then answers with KWPROG_RUN_RESUME.
++ */
++#define KWPROG_RUN_UPCALLS	1
++#define KWPROG_RUN_RESUME	2
++/* The number of such a call; beyond those of the system calls. */
++#define KWPROG_UPCALL		0x10000
++
+ #define KWPROG_IOC_MAGIC	0xBC
+ /*
+  * Compile a module, or take the host's from the last time, and map its

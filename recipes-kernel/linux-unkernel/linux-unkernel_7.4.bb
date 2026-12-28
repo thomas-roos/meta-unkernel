@@ -17,6 +17,7 @@ SRC_URI += "\
     https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-${PV}.tar.xz;name=linux \
     ${BUSYBOX_STATIC_URL};name=busybox;unpack=0 \
     file://config \
+    file://0002-wasm-kwprog-programs-for-Linux.patch \
 "
 SRC_URI[linux.sha256sum] = "59e4a4492710120c2bbbb4308a230137d40e5c3addfda656ef443153f02c5db6"
 # The base initramfs's busybox: guest/base/pins.sh at UNKERNEL_SRCREV (its

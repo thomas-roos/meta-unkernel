@@ -1,0 +1,1786 @@
+kwprog for programs of musl-wasm (work in progress)
+
+On top of the draft "Let the kernel do the system calls of WASI programs
+(kwprog)" of Pooya Parsa: https://github.com/pithings/unkernel/pull/470
+
+Upstream-Status: Pending
+---
+diff --git a/guest/base/initramfs/init b/guest/base/initramfs/init
+index 8510b8d..aca4fe9 100755
+--- a/guest/base/initramfs/init
++++ b/guest/base/initramfs/init
+@@ -95,6 +95,13 @@ case $aslr in
+ esac
+ echo $aslr > /proc/sys/kernel/randomize_va_space
+ 
++# WebAssembly programs, before the check in 5.: a distro's /bin/sh and init
++# may be some. The path is the merged root's (kw/layer). /usr/lib/kw/rc does
++# this too, for a root that comes up in another way.
++d=/proc/sys/fs/binfmt_misc
++[ -d $d ] && mount -t binfmt_misc binfmt_misc $d 2>/dev/null &&
++	printf '%s\n' ':wasi:M::\x00asm\x01\x00\x00\x00::/usr/lib/kw/kwwasi:PC' > $d/register
++
+ # mib SIZE: SIZE (MiB, or N% of the memory) in MiB in $n; fails on anything else.
+ mib() {
+ 	n=$1
+diff --git a/guest/base/rootfs/usr/lib/kw/rc b/guest/base/rootfs/usr/lib/kw/rc
+index 45d2a0c..ddb0536 100755
+--- a/guest/base/rootfs/usr/lib/kw/rc
++++ b/guest/base/rootfs/usr/lib/kw/rc
+@@ -54,7 +54,7 @@ echo '0 2147483647' > /proc/sys/net/ipv4/ping_group_range
+ d=/proc/sys/fs/binfmt_misc
+ if [ -d $d ] && { mountpoint -q $d || mount -t binfmt_misc binfmt_misc $d 2>/dev/null; } &&
+ 	[ -x /usr/lib/kw/kwwasi ] && [ ! -e $d/wasi ]; then
+-	printf '%s\n' ':wasi:M::\x00asm\x01\x00\x00\x00::/usr/lib/kw/kwwasi:P' > $d/register
++	printf '%s\n' ':wasi:M::\x00asm\x01\x00\x00\x00::/usr/lib/kw/kwwasi:PC' > $d/register
+ fi
+ dev() {
+ 	g=$1 m=$2
+diff --git a/guest/src/kwwasi.c b/guest/src/kwwasi.c
+index 38f5c18..e4da6d4 100644
+--- a/guest/src/kwwasi.c
++++ b/guest/src/kwwasi.c
+@@ -12,7 +12,7 @@
+  * for an executable .wasm file. PATH is the file name exec was given (for
+  * a program found through $PATH, the shell's full path; a symlink's own
+  * name, not its target). The program's argv[0] is ARGV0, except that an
+- * ARGV0 without a slash (found through $PATH) becomes PATH, so a program
++ * ARGV0 that is PATH's last part (found through $PATH) becomes PATH, so a program
+  * that finds its files from argv[0] (CPython's stdlib) works from $PATH,
+  * and a multicall program still sees the name it was called by. The host
+  * side is js/core/wasi-exec.ts. This process stays the program as far as
+@@ -117,11 +117,14 @@
+  *   and how much the kernel reads or writes there: a call nobody described
+  *   could write past its buffer into this process's heap, and the program
+  *   would hang or fail later, somewhere else. Not on the list: what would
+- *   act on this process instead of the program (fork, clone, execve, exit,
+- *   mmap, brk, rt_sigaction, prctl, seccomp, setrlimit, and set*id, which
+- *   as a bare system call changes one thread), and what WASI has (read,
++ *   act on this process instead of the program (fork, clone, exit, mmap,
++ *   brk, rt_sigaction, prctl, seccomp, setrlimit), and what WASI has (read,
+  *   write, lseek...: a descriptor works in both). An ioctl or fcntl is
+  *   listed by its command.
++ * - execve replaces this process, and so the program: its pid, parent and
++ *   descriptors stay, the connection to the host closes, and the host ends
++ *   the program there. Its argv and envp cross as their strings, one after
++ *   the other. set*id and setgroups are libc's, for every thread.
+  * - An argument is a number, or a buffer that the kernel reads (in),
+  *   writes (out) or both. NULL is the number 0, or with a length, a NULL
+  *   buffer of that size, which the call gets as Linux's would (EFAULT, or
+@@ -292,9 +295,11 @@
+ #include <dirent.h>
+ #include <errno.h>
+ #include <fcntl.h>
++#include <grp.h>
+ #include <netinet/in.h>
+ #include <poll.h>
+ #include <pthread.h>
++#include <sched.h>
+ #include <semaphore.h>
+ #include <signal.h>
+ #include <spawn.h>
+@@ -304,9 +309,11 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/auxv.h>
+ #include <sys/epoll.h>
+ #include <sys/eventfd.h>
+ #include <sys/file.h>
++#include <linux/input.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+ #include <sys/socket.h>
+@@ -322,7 +329,7 @@
+ #include "kwconnect.h"
+ 
+ #define KWWASI_PORT 1021
+-#define KWWASI_VERSION 5
++#define KWWASI_VERSION 6
+ #define MAX_FRAME (64u << 20)
+ #define CHUNK (256u << 10)
+ #define SETTLE_NS 2000000000ull
+@@ -353,6 +360,7 @@ enum {
+ 	OP_THREAD = 7,
+ 	OP_EXTEND = 8,
+ 	EV_SIGNAL = 9,
++	OP_RING = 10, /* from the host: it can use a page of this process (ring_open()); to it: that page's kwshm id (u32) */
+ 	R_READ = 16,      /* u32 fd, u32 len -> bytes */
+ 	R_PREAD = 17,     /* u32 fd, u32 len, u64 off -> bytes */
+ 	R_WRITE = 18,     /* u32 fd, bytes -> u32 n */
+@@ -432,6 +440,8 @@ static _Atomic int threaded, sig_on;
+ static _Atomic uint64_t sig_caught, sig_pending;
+ /* Those of sig_pending that have ended no call yet: the next that would wait is EINTR (wait_fds()). */
+ static _Atomic uint64_t sig_new;
++/* One came that the host was not told of (EV_SIGNAL). */
++static _Atomic int sig_untold;
+ /* An eventfd that on_signal() writes: a poll() that includes it misses no signal. */
+ static int sig_ev = -1;
+ /* The eventfd behind R_SIGFD's descriptors, once there is one: readable while sig_pending is not 0. */
+@@ -636,6 +646,9 @@ static __thread int host_spoke;
+ 
+ static void send_all(const void *p, size_t n);
+ 
++/* struct kwprog_args' `signals`, with `interrupt` after it, while the kernel serves the program (direct()). */
++static _Atomic uint32_t *told;
++
+ /* A signal the program catches, or a child's end (extend()): note it, and wake whichever poll() waits. */
+ static void on_signal(int sig)
+ {
+@@ -645,6 +658,11 @@ static void on_signal(int sig)
+ 	if (sig_caught & bit) {
+ 		sig_pending |= bit;
+ 		sig_new |= bit;
++		sig_untold = 1;
++		if (told) {
++			told[0] = 1;
++			told[1] = 1;
++		}
+ 		if (sig_fd >= 0)
+ 			(void)!write(sig_fd, &one, sizeof(one));
+ 	}
+@@ -676,6 +694,7 @@ static void announce(void)
+ 	uint64_t n;
+ 
+ 	(void)!read(sig_ev, &n, sizeof(n));
++	sig_untold = 0;
+ 	if (sig_pending)
+ 		send_all((uint32_t[2]){ EV_SIGNAL, 0 }, HDR);
+ }
+@@ -1176,6 +1195,8 @@ static int resolve(int dirfd, const char *path, int creating)
+ }
+ 
+ static int spawn_thread(uint32_t arg, int *tid);
++/* The descriptor 3 that this process inherited, if any: the program has it once it closes its "/" there (SYS_close). */
++static int under_root = -1;
+ static int high(int fd, int at);
+ 
+ /*
+@@ -1246,9 +1267,18 @@ static const struct syscall_rule {
+ 	{ SYS_getrusage, 2, 0, ANY, { I, OUT(144) } },
+ 	{ SYS_prlimit64, 4, 0, ANY, { I, I, NUL, OUT(16) } }, /* reads only: this process needs its own limits */
+ 	{ SYS_times, 1, 0, ANY, { OUT(32) } },
++	{ SYS_setgroups, 2, 0, ANY, { I, INN(0, 4) } },
++	{ SYS_setgid, 1, 0, ANY, { I } },
++	{ SYS_setuid, 1, 0, ANY, { I } },
++	{ SYS_setregid, 2, 0, ANY, { I, I } },
++	{ SYS_setreuid, 2, 0, ANY, { I, I } },
++	{ SYS_setresgid, 3, 0, ANY, { I, I, I } },
++	{ SYS_setresuid, 3, 0, ANY, { I, I, I } },
++	{ SYS_execve, 3, 0, ANY, { S, INANY, INANY } }, /* argv, envp: strings (do_execve()) */
+ 	{ SYS_getcwd, 2, 1, ANY, { OUTN(1, 1), I } },
+ 	{ SYS_chdir, 1, 0, ANY, { S } },
+ 	{ SYS_fchdir, 1, 0, ANY, { F } },
++	{ SYS_chroot, 1, 0, ANY, { S } },
+ 	/* Others. */
+ 	{ SYS_kill, 2, 0, ANY, { I, I } },
+ 	{ SYS_wait4, 4, 0, ANY, { I, OUT(4), I, OUT(144) } },
+@@ -1257,6 +1287,16 @@ static const struct syscall_rule {
+ 	/* The system. */
+ 	{ SYS_uname, 1, 0, ANY, { OUT(390) } },
+ 	{ SYS_sysinfo, 1, 0, ANY, { OUT(112) } },
++	{ SYS_sethostname, 2, 0, ANY, { INN(1, 1), I } },
++	{ SYS_clock_settime, 2, 0, ANY, { I, IN(16) } },
++	{ SYS_syslog, 3, 1, ANY, { I, OUTN(2, 1), I } },
++	{ SYS_mount, 5, 0, ANY, { S, S, S, I, S } }, /* NULL: also for a source, type or data that is not there */
++	{ SYS_umount2, 2, 0, ANY, { S, I } },
++	{ SYS_pivot_root, 2, 0, ANY, { S, S } },
++	{ SYS_swapon, 2, 0, ANY, { S, I } },
++	{ SYS_swapoff, 1, 0, ANY, { S } },
++	{ SYS_sync, 0, 0, ANY, { I } },
++	{ SYS_reboot, 4, 0, ANY, { I, I, I, NUL } },
+ 	{ SYS_sched_getaffinity, 3, 1, ANY, { I, I, OUTN(1, 1) } },
+ 	/* Descriptors. */
+ 	{ SYS_close, 1, 0, ANY, { F } },
+@@ -1298,11 +1338,36 @@ static const struct syscall_rule {
+ 	{ SYS_ioctl, 3, 0, TIOCGPGRP, { F, I, OUT(4) } },
+ 	{ SYS_ioctl, 3, 0, TIOCSPGRP, { F, I, IN(4) } },
+ 	{ SYS_ioctl, 3, 0, TIOCSCTTY, { F, I, I } },
++	{ SYS_ioctl, 3, 0, TIOCNOTTY, { F, I, I } },
++	{ SYS_ioctl, 3, 0, TIOCCONS, { F, I, I } },
+ 	{ SYS_ioctl, 3, 0, TIOCGPTN, { F, I, OUT(4) } },
+ 	{ SYS_ioctl, 3, 0, TIOCSPTLCK, { F, I, IN(4) } },
+ 	{ SYS_ioctl, 3, 0, FIONREAD, { F, I, OUT(4) } },
++	/* evdev, with the sizes SDL2 asks for: which axes a mouse has, and the keys that are down. */
++	{ SYS_ioctl, 3, 0, EVIOCGBIT(EV_REL, 4), { F, I, OUT(4) } },
++	{ SYS_ioctl, 3, 0, EVIOCGKEY(96), { F, I, OUT(96) } },
+ 	{ SYS_ioctl, 3, 0, FIONBIO, { F, I, IN(4) } },
+ 	{ SYS_ioctl, 3, 0, SIOCGIFINDEX, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCGIFFLAGS, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCSIFFLAGS, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCGIFADDR, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCSIFADDR, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCGIFDSTADDR, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCSIFDSTADDR, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCGIFBRDADDR, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCSIFBRDADDR, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCGIFNETMASK, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCSIFNETMASK, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCGIFMETRIC, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCSIFMETRIC, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCGIFMTU, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCSIFMTU, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCGIFHWADDR, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCSIFHWADDR, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCGIFTXQLEN, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCSIFTXQLEN, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCGIFNAME, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCSIFNAME, { F, I, INOUT(40) } },
+ 	/* Files, where WASI has no call or says less (st_mode, modes, a FIFO, the cwd). */
+ 	{ SYS_openat, 4, 0, ANY, { F, S, I, I } },
+ 	{ SYS_fstat, 2, 0, ANY, { F, OUT(128) } },
+@@ -1317,6 +1382,22 @@ static const struct syscall_rule {
+ 	{ SYS_fchown, 3, 0, ANY, { F, I, I } },
+ 	{ SYS_fchownat, 5, 0, ANY, { F, S, I, I, I } },
+ 	{ SYS_mknodat, 4, 0, ANY, { F, S, I, I } },
++	/* These WASI has too, but only below a preopened directory. A libc whose paths are Linux's needs them so. */
++	{ SYS_mkdirat, 3, 0, ANY, { F, S, I } },
++	{ SYS_unlinkat, 3, 0, ANY, { F, S, I } },
++	{ SYS_symlinkat, 3, 0, ANY, { S, F, S } },
++	{ SYS_linkat, 5, 0, ANY, { F, S, F, S, I } },
++	{ SYS_renameat, 4, 0, ANY, { F, S, F, S } },
++	{ SYS_renameat2, 5, 0, ANY, { F, S, F, S, I } },
++	{ SYS_readlinkat, 4, 1, ANY, { F, S, OUTN(3, 1), I } },
++	{ SYS_getdents64, 3, 1, ANY, { F, OUTN(2, 1), I } },
++	{ SYS_utimensat, 4, 0, ANY, { F, S, IN(32), I } },
++	{ SYS_truncate, 2, 0, ANY, { S, I } },
++	{ SYS_ftruncate, 2, 0, ANY, { F, I } },
++	{ SYS_fallocate, 4, 0, ANY, { F, I, I, I } },
++	{ SYS_fsync, 1, 0, ANY, { F } },
++	{ SYS_fdatasync, 1, 0, ANY, { F } },
++	{ SYS_syncfs, 1, 0, ANY, { F } },
+ 	{ SYS_inotify_init1, 1, 0, ANY, { I } },
+ 	{ SYS_inotify_add_watch, 3, 0, ANY, { F, S, I } },
+ 	{ SYS_inotify_rm_watch, 2, 0, ANY, { F, I } },
+@@ -1466,6 +1547,37 @@ static long do_connect(int fd, const void *addr, socklen_t n)
+ 	return -err;
+ }
+ 
++/* The strings in `p`, one after the other, as a vector ending with NULL. */
++static char **strings(uint8_t *p, uint32_t len)
++{
++	uint32_t n = 0;
++	char **v;
++
++	if (len && p[len - 1])
++		return errno = EFAULT, NULL;
++	for (uint32_t i = 0; i < len; i++)
++		n += !p[i];
++	v = calloc(n + 1, sizeof(*v));
++	for (uint32_t i = 0; v && i < n; i++) {
++		v[i] = (char *)p;
++		p += strlen(v[i]) + 1;
++	}
++	return v;
++}
++
++/* execve(): returns only an error. */
++static long do_execve(const char *path, uint8_t **p, const uint32_t *len)
++{
++	char **argv = strings(p[1], len[1]), **envp = argv ? strings(p[2], len[2]) : NULL;
++
++	if (envp)
++		execve(path, argv, envp);
++	int e = errno;
++	free(argv);
++	free(envp);
++	return -e;
++}
++
+ /*
+  * wait4() that waits in wait_fds(): a child's end writes sig_ev (SIGCHLD),
+  * which the program's own thread watches; others look again every 20 ms.
+@@ -1788,6 +1900,32 @@ static int do_syscall(struct req *r, struct buf *out)
+ 		free(pf);
+ 		break;
+ 	}
++	case SYS_execve:
++		if (!p[0] || !p[1] || !p[2])
++			return EFAULT;
++		ret = do_execve((char *)p[0], p, len);
++		break;
++	case SYS_setgroups:
++		ret = raw(setgroups(v[0], (gid_t *)p[1]));
++		break;
++	case SYS_setgid:
++		ret = raw(setgid(v[0]));
++		break;
++	case SYS_setuid:
++		ret = raw(setuid(v[0]));
++		break;
++	case SYS_setregid:
++		ret = raw(setregid(v[0], v[1]));
++		break;
++	case SYS_setreuid:
++		ret = raw(setreuid(v[0], v[1]));
++		break;
++	case SYS_setresgid:
++		ret = raw(setresgid(v[0], v[1], v[2]));
++		break;
++	case SYS_setresuid:
++		ret = raw(setresuid(v[0], v[1], v[2]));
++		break;
+ 	case SYS_epoll_pwait:
+ 		ret = do_epoll_pwait(fd, p[1], (int)v[2], (int)v[3]);
+ 		break;
+@@ -1865,6 +2003,13 @@ static int do_syscall(struct req *r, struct buf *out)
+ 	default:
+ 		ret = raw(syscall(nr, v[0], v[1], v[2], v[3], v[4], v[5]));
+ 	}
++	if (nr == SYS_close && fd == 3 && under_root >= 0) {
++		dup2(under_root, 3);
++		if (under_root < OWN_MAX)
++			own[under_root] = 0;
++		close(under_root);
++		under_root = -1;
++	}
+ 	if (nr == SYS_close || nr == SYS_dup3)
+ 		forget_kind((int)v[nr == SYS_dup3]);
+ 	if (ret < 0)
+@@ -2062,7 +2207,9 @@ static int do_sigaction(uint32_t sig, uint32_t how)
+ 	if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP || sig == SIGSYS)
+ 		return EINVAL;
+ 	bit = 1ull << (sig - 1);
+-	if (sig == SIGCHLD) {
++	if (told)
++		sa.sa_flags = 0;
++	if (sig == SIGCHLD && !told) {
+ 		/* Its handler stays (wait4() needs it), so ignoring it, with children reaped by the kernel, cannot be had. */
+ 		if (how == 1)
+ 			return EINVAL;
+@@ -2073,7 +2220,7 @@ static int do_sigaction(uint32_t sig, uint32_t how)
+ 		sig_caught |= bit;
+ 		sig_on = 1;
+ 	}
+-	if (sig != SIGCHLD && sigaction(sig, &sa, NULL) < 0) {
++	if ((sig != SIGCHLD || told) && sigaction(sig, &sa, NULL) < 0) {
+ 		sig_caught &= ~bit;
+ 		return errno;
+ 	}
+@@ -2093,12 +2240,18 @@ static uint64_t do_sigtake(uint64_t mask, uint64_t *left)
+ 	uint64_t old;
+ 
+ 	pthread_mutex_lock(&sig_lock);
++	if (told) {
++		told[0] = 0;
++		told[1] = 0;
++	}
+ 	/* In this order: a signal that comes in between still ends a call, unless it is taken here. */
+ 	sig_new &= ~mask;
+ 	old = atomic_fetch_and(&sig_pending, ~mask);
+ 	sig_sync();
+ 	pthread_mutex_unlock(&sig_lock);
+ 	*left = old & ~mask;
++	if (told && *left)
++		told[0] = 1;
+ 	return old & mask;
+ }
+ 
+@@ -2138,12 +2291,24 @@ static void extend(void)
+ 
+ 	sig_ev = high(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), 540);
+ 	own[sig_ev] = 1;
++	/*
++	 * An init's "umount -a" would take away binfmt_misc, and with it the
++	 * format that its later fork()s start with, as the one to power off.
++	 */
++	if (getpid() == 1) {
++		int fd = open("/proc/sys/fs/binfmt_misc/status", O_RDONLY | O_CLOEXEC);
++
++		if (fd >= 0)
++			own[high(fd, 560)] = 1;
++	}
+ 	extended = 1;
+ 	virt_fd = -1;
+ 	if (dup3(root_fd, 3, O_CLOEXEC) < 0)
+ 		die("dup3");
+ 	forget_kind(3);
+-	sigaction(SIGCHLD, &sa, NULL);
++	/* While the kernel serves the program, its calls end by themselves: do_sigaction() sets this one too. */
++	if (!told)
++		sigaction(SIGCHLD, &sa, NULL);
+ 	/* It may have been started with SIGCHLD blocked, and do_wait4() waits for the handler. */
+ 	sigemptyset(&chld);
+ 	sigaddset(&chld, SIGCHLD);
+@@ -2590,17 +2755,6 @@ static int mod_fd = -1;
+ /* How many listeners tcp_listen() made, at descriptors 4, 5, ... */
+ static int listeners;
+ 
+-/*
+- * The kernel closes what is close-on-exec when the process becomes the
+- * program (direct()): that is right for kwwasi's own descriptors, not for 3
+- * and the listeners, which are so for a spawned child's sake.
+- */
+-static void keep_open(int keep)
+-{
+-	for (int fd = 3; fd < 4 + listeners; fd++)
+-		fcntl(fd, F_SETFD, keep ? 0 : FD_CLOEXEC);
+-}
+-
+ /* The kernel's include/uapi/linux/kwprog.h. */
+ struct kwprog_load {
+ 	int32_t fd;
+@@ -2609,13 +2763,18 @@ struct kwprog_load {
+ 	uint32_t window_len, id;
+ };
+ struct kwprog_args {
+-	uint32_t argc, argv_len, envc, env_len, cwd, reserved[3];
++	uint32_t argc, argv_len, envc, env_len, cwd;
++	_Atomic uint32_t signals, interrupt;
++	uint32_t request; /* an upcall: where its frame is, from here */
+ 	char strings[];
+ };
+ enum { KWPROG_CWD_OFF, KWPROG_CWD_AUTO_WARN, KWPROG_CWD_AUTO, KWPROG_CWD_ROOT, KWPROG_CWD_CWD };
+ struct kwprog_run {
+-	uint32_t id, flags, reserved[6];
++	uint32_t id, flags;
++	int64_t result;
++	uint32_t reserved[4];
+ };
++enum { KWPROG_RUN_UPCALLS = 1, KWPROG_RUN_RESUME = 2 };
+ #define KWPROG_IOC_LOAD _IOWR(0xBC, 0x00, struct kwprog_load)
+ #define KWPROG_IOC_RUN _IOWR(0xBC, 0x01, struct kwprog_run)
+ /* The kernel's default window, which the strings may take a quarter of. */
+@@ -2628,6 +2787,31 @@ struct kwprog_run {
+  * worker is gone, or the host lost it otherwise. ENOENT: restored before the
+  * program did anything, so once more.
+  */
++static long upcall(uint8_t *frame, size_t room)
++{
++	static struct buf out;
++	uint32_t h[2];
++	struct req r;
++	int e;
++
++	memcpy(h, frame, HDR);
++	if (h[1] > room - HDR)
++		return -EINVAL;
++	if (!extended)
++		extend();
++	r = (struct req){ frame + HDR, frame + HDR + h[1], 0 };
++	bframe(&out);
++	bu32(&out, 0);
++	e = serve(h[0], &r, &out);
++	if (e)
++		out.len = HDR + 4;
++	if (out.len - HDR > room)
++		return -E2BIG;
++	memcpy(out.p + HDR, &e, 4);
++	memcpy(frame, out.p + HDR, out.len - HDR);
++	return out.len - HDR;
++}
++
+ static void direct(char **argv, char **env)
+ {
+ 	static int restored;
+@@ -2663,14 +2847,18 @@ static void direct(char **argv, char **env)
+ 		to = stpcpy(to, *v) + 1;
+ 	for (char **v = env; v && *v; v++)
+ 		to = stpcpy(to, *v) + 1;
+-	keep_open(1);
+-	ioctl(dev, KWPROG_IOC_RUN, &(struct kwprog_run){ .id = load.id });
++	own[dev] = 1;
++	told = &a->signals;
++	/* Returns 1 for what the kernel leaves to this process: serve() that, and go on. */
++	for (struct kwprog_run run = { .id = load.id, .flags = KWPROG_RUN_UPCALLS }; ioctl(dev, KWPROG_IOC_RUN, &run) == 1; run.flags |= KWPROG_RUN_RESUME)
++		run.result = upcall((uint8_t *)a + a->request, load.window_len - a->request);
+ 	e = errno;
++	told = NULL;
++	own[dev] = 0;
+ 	if (e == ESTALE) {
+ 		/* It ran, and dev is closed. The same words as for one that ran through kwwasi. */
+ 		lost(ECONNRESET);
+ 	}
+-	keep_open(0);
+ 	munmap(a, load.window_len);
+ 	if (e == ENOENT && restored++ < 8) {
+ 		close(dev);
+@@ -2687,6 +2875,7 @@ out:
+ /* Descriptor 3, the program's "/", and how its paths are resolved (the top, resolve()). */
+ static void preopen(void)
+ {
++	int inherited = fcntl(3, F_DUPFD_CLOEXEC, 610);
+ 	const char *mode = getenv("KWWASI_CWD");
+ 	struct stat c, r;
+ 	char cwd[4096];
+@@ -2714,6 +2903,11 @@ static void preopen(void)
+ 	if (dup3(fd, 3, O_CLOEXEC) < 0)
+ 		die("dup3");
+ 	close(fd);
++	if (inherited >= 0) {
++		if (inherited < OWN_MAX)
++			own[inherited] = 1;
++		under_root = inherited;
++	}
+ }
+ 
+ /* A listening TCP socket for "ADDR:PORT" (KWWASI_TCPLISTEN, the top); -1 with errno (EINVAL: not ADDR:PORT). */
+@@ -2843,16 +3037,119 @@ static void module_asked(const uint8_t *payload, uint32_t len)
+ 	mod_fd = -1;
+ }
+ 
++/*
++ * The ring: requests and replies in memory that the program's worker on the
++ * host reaches itself (kwshm), instead of the connection, whose every message
++ * wakes three threads. It is for the program's own thread, and only while both
++ * sides watch it: after a reply this process looks at `req` for RING_SPIN_NS
++ * before it waits for the connection, and the worker looks at `rep` for a
++ * while before it has the reply sent over the connection. Whoever stops looking
++ * says so with a compare and swap, so no request or reply is missed.
++ * Requests and replies longer than RING_DATA go over the connection.
++ */
++#define RING_HEAD 64
++#define RING_DATA (128u << 10)
++#define RING_AFTER 16 /* requests before a program gets one */
++#define RING_SPIN_NS 50000
++enum { REQ_ASLEEP, REQ_WATCHED, REQ_POSTED, REQ_TAKEN };
++enum { REP_WATCHED, REP_READY, REP_ASLEEP, REP_SENT };
++struct ring {
++	_Atomic uint32_t req, rep;
++	uint32_t req_len, rep_len;
++};
++static struct ring *ring;
++static int ring_offered;
++
++/* From the kernel's include/uapi/linux/kwshm.h. */
++struct kwshm_export {
++	int32_t fd;
++	uint32_t flags;
++	uint64_t offset, length, size;
++	uint32_t id, pages;
++};
++#define KWSHM_IOC_EXPORT _IOWR(0xBB, 0x00, struct kwshm_export)
++
++/* Without /dev/kwshm, or when anything fails, the connection does it all. */
++static void ring_open(void)
++{
++	struct kwshm_export e = { .length = RING_HEAD + RING_DATA };
++	int dev = open("/dev/kwshm", O_RDWR | O_CLOEXEC);
++	void *p = MAP_FAILED;
++
++	ring_offered = 0;
++	if (dev < 0)
++		return;
++	e.length = (e.length + 4095) & ~4095ull;
++	e.fd = memfd_create("kwwasi", MFD_CLOEXEC);
++	if (e.fd >= 0 && !ftruncate(e.fd, e.length))
++		p = mmap(NULL, e.length, PROT_READ | PROT_WRITE, MAP_SHARED, e.fd, 0);
++	if (p == MAP_FAILED || ioctl(dev, KWSHM_IOC_EXPORT, &e)) {
++		if (p != MAP_FAILED)
++			munmap(p, e.length);
++		close(dev);
++	} else {
++		ring = p;
++		own[high(dev, 540)] = 1; /* the export lives as long as this is open */
++		send_all((uint32_t[3]){ OP_RING, 4, e.id }, HDR + 4);
++	}
++	if (e.fd >= 0)
++		close(e.fd);
++}
++
++/* The next request from the ring (as recv_frame()), or NULL: take it from the connection. */
++static uint8_t *ring_take(uint32_t h[2])
++{
++	uint32_t was = REQ_WATCHED;
++	int64_t end;
++
++	if (!ring || rx_pending())
++		return NULL;
++	atomic_store(&ring->req, REQ_WATCHED);
++	end = mono_ns() + RING_SPIN_NS;
++	while (atomic_load(&ring->req) != REQ_POSTED) {
++		if ((sig_on && sig_new) || mono_ns() > end) {
++			if (atomic_compare_exchange_strong(&ring->req, &was, REQ_ASLEEP))
++				return NULL;
++			break;
++		}
++		sched_yield();
++	}
++	atomic_store(&ring->req, REQ_TAKEN);
++	memcpy(h, (uint8_t *)ring + RING_HEAD, HDR);
++	if (ring->req_len > RING_DATA || ring->req_len < HDR || h[1] != ring->req_len - HDR)
++		lost(EPROTO);
++	return (uint8_t *)ring + RING_HEAD + HDR;
++}
++
++/* The reply to a request from the ring. False: send it over the connection. */
++static int ring_reply(struct buf *out)
++{
++	uint32_t was = REP_WATCHED;
++
++	/* A signal that came during the call is told first, over the connection, so that the program sees it when the call returns. */
++	if (out->len - HDR > RING_DATA || sig_untold) {
++		atomic_store(&ring->rep, REP_SENT);
++		return 0;
++	}
++	memcpy((uint8_t *)ring + RING_HEAD, out->p + HDR, out->len - HDR);
++	ring->rep_len = out->len - HDR;
++	return atomic_compare_exchange_strong(&ring->rep, &was, REP_READY);
++}
++
+ /* Serve this thread's connection: requests until EXIT, or for a wasm thread's, until it ends (lost()). */
+ static _Noreturn void serve_requests(void)
+ {
+ 	struct buf out = { 0 }; /* kept from one reply to the next, as rx (btrim()) */
++	int served = 0;
+ 
+ 	for (;;) {
+ 		uint32_t h[2];
+-		uint8_t *payload = recv_frame(h);
++		uint8_t *payload = thread_conn ? NULL : ring_take(h);
+ 		struct req r;
+-		int e;
++		int e, ringed = !!payload;
++
++		if (!payload)
++			payload = recv_frame(h);
+ 
+ 		if (h[0] == OP_EXIT)
+ 			host_exit(payload, h[1]);
+@@ -2864,6 +3161,10 @@ static _Noreturn void serve_requests(void)
+ 			extend();
+ 			continue;
+ 		}
++		if (h[0] == OP_RING && !thread_conn) {
++			ring_offered = 1;
++			continue;
++		}
+ 		r = (struct req){ payload, payload + h[1], 0 };
+ 		bframe(&out);
+ 		bu32(&out, 0);
+@@ -2871,8 +3172,14 @@ static _Noreturn void serve_requests(void)
+ 		if (e)
+ 			out.len = HDR + 4; /* the errno alone */
+ 		memcpy(out.p + HDR, &e, 4);
+-		if (!host_spoke)
++		/* Before the reply: the host takes it on its way to that. */
++		if (ring_offered && ++served > RING_AFTER)
++			ring_open();
++		if (!host_spoke && !(ringed && ring_reply(&out))) {
++			if (!thread_conn && sig_untold)
++				announce();
+ 			send_frame(OP_REPLY, &out);
++		}
+ 		host_spoke = 0;
+ 		btrim(&out);
+ 	}
+@@ -2964,7 +3271,7 @@ int main(int argc, char **argv)
+ 	char cwd[4096];
+ 
+ 	if (argc < 3) {
+-		fprintf(stderr, "usage: kwwasi PATH ARGV0 [ARG...] (run by binfmt_misc with flag P)\n");
++		fprintf(stderr, "usage: kwwasi PATH ARGV0 [ARG...] (run by binfmt_misc with flags PC)\n");
+ 		return 2;
+ 	}
+ 	run = getenv("KWWASI_RUN");
+@@ -2974,7 +3281,11 @@ int main(int argc, char **argv)
+ 		fprintf(stderr, "kwwasi: KWWASI_RUN=%s: not direct, direct-only or vsock\n", run);
+ 		exit(126);
+ 	}
+-	fd = open(argv[1], O_RDONLY | O_CLOEXEC);
++	/* binfmt_misc's flag C comes with the module open, else the program would inherit that. */
++	errno = 0;
++	fd = getauxval(AT_EXECFD);
++	if (errno)
++		fd = open(argv[1], O_RDONLY | O_CLOEXEC);
+ 	if (fd < 0 || fstat(fd, &st) < 0)
+ 		die(argv[1]);
+ 	mod_fd = high(fd, 530);
+@@ -2984,7 +3295,8 @@ int main(int argc, char **argv)
+ 
+ 	tcp_listen();
+ 	preopen();
+-	if (!strchr(argv[2], '/'))
++	/* Only a name that $PATH found: a caller's own ("-sh", "sh" for busybox) says what the program is to be. */
++	if (strrchr(argv[1], '/') && !strcmp(strrchr(argv[1], '/') + 1, argv[2]))
+ 		argv[2] = argv[1];
+ 	if (strcmp(run, "vsock")) {
+ 		direct(argv + 2, environ);
+diff --git a/js/cli.ts b/js/cli.ts
+index c01c73d..52f74c8 100644
+--- a/js/cli.ts
++++ b/js/cli.ts
+@@ -830,7 +830,7 @@ try {
+ 		soundIn: soundIn.option,
+ 		camera: camera.option,
+ 		vsock: !flag("no-vsock"),
+-		shm: flag("shm"),
++		shm: flag("shm") || flag("wasi"),
+ 		wasmPrograms: !flag("no-wasm-programs"),
+ 		serial: flag("serial") ? { attach: [new FakeSerialBackend()] } : undefined,
+ 		bluetooth: flag("bluetooth") ? { attach: new VirtualLeController({ central: new FakeGattCentral([fakeDemoPeripheral()]), address: "02:6B:77:62:74:01", label: "Fake Bluetooth" }) } : undefined,
+@@ -850,7 +850,7 @@ try {
+ 		: await createKernelOn(cliPlatform, { ...common, disks, net: net ?? netSpec });
+ 	if (worker) log(`[host] kernel worker: input and frames by ${vm.transport === "shared" ? "shared memory" : "messages"}`);
+ 	if (vm.distro) log(`[host] distro: ${/^https?:/.test(vm.distro.name) ? vm.distro.name : rel(vm.distro.name)} is /dev/wda (${vm.distro.fs}, label ${vm.distro.label}, ${(vm.distro.size / 1048576).toFixed(1)} MiB, read-only)`);
+-	if (flag("wasi")) serveWasiPrograms(vm.vsock!, { log });
++	if (flag("wasi")) serveWasiPrograms(vm.vsock!, { log, shm: vm.shm });
+ 	vmReady(vm);
+ } catch (e) {
+ 	process.stderr.write(`[host] boot failed: ${(e as Error).stack ?? e}\n`);
+diff --git a/js/core/prog-serve.ts b/js/core/prog-serve.ts
+index 42e657a..8b09593 100644
+--- a/js/core/prog-serve.ts
++++ b/js/core/prog-serve.ts
+@@ -19,7 +19,7 @@
+ // too, so nothing here uses them later.
+ // Universal: no node: imports, no DOM.
+ 
+-import { type DirectStart, CALL, CALL_BYTES, CALL_RET, CALLS_MAX, CLOCK, CLOCK_BYTES, COUNT, DEAD, DONE, EXITED, IN, keepBytes, LAST, lastWords, LINKED, NR_exit_group, NR_write, OUT, PAGES, RANGES, REP, REQ, result, shimImports, SHUT, STATE, TRAP_STATUS, UP_TO_RET, WINDOW, writeCall } from "./prog-worker.ts";
++import { type DirectStart, CALL, CALL_BYTES, CALL_RET, CALLS_MAX, CLOCK, CLOCK_BYTES, COUNT, DEAD, DONE, EXITED, IN, keepBytes, LAST, lastWords, LINKED, NR_exit_group, NR_write, OUT, PAGES, RANGES, REP, REQ, result, shimImports, SHUT, STATE, TRAP_STATUS, UNWINDS, UP_TO_RET, WINDOW, writeCall } from "./prog-worker.ts";
+ import { type Compiled, type ProgramWorker, WorkerPool } from "./wasi-exec.ts";
+ import type { WasiProgramEndpoint } from "./wasi-program.ts";
+ 
+@@ -199,6 +199,8 @@ export class ProgServer {
+ 			wasm_prog_end: (id: number): number => {
+ 				const s = this.#served.get(id);
+ 				if (!s) return 0;
++				// It shuts the gate by itself, soon.
++				if (s.gate && !s.gone && Atomics.load(s.ctl, STATE >> 2) === UNWINDS && Atomics.load(s.gate, 0) !== SHUT) return EAGAIN;
+ 				// From here on the worker is not inside, or it is dead.
+ 				const was = s.gate && !s.gone ? Atomics.compareExchange(s.gate, 0, OUT, SHUT) : SHUT;
+ 				if (was === IN || was === LAST) {
+diff --git a/js/core/prog-shim.ts b/js/core/prog-shim.ts
+index 3c1e0ab..4b92e50 100644
+--- a/js/core/prog-shim.ts
++++ b/js/core/prog-shim.ts
+@@ -27,121 +27,122 @@ export const progTrampWasm =
+ 
+ /** @internal The module between a program and its task (prog-shim.wat), base64. */
+ export const progShimWasm =
+-	"AGFzbQEAAAABrgIpYAJ/fwF/YAF/AX9gA39/fwF/YAV/f39/fwF/YAR/f39/AX9gBn9/f39/fwF/YAF/AX5gBX9/f35/AX9gAn9/AGABfwBgAABgAn9+AX9g" +
++	"AGFzbQEAAAABrgIpYAJ/fwF/YAF/AX9gA39/fwF/YAV/f39/fwF/YAR/f39/AX9gBn9/f39/fwF/YAF/AX5gBX9/f35/AX9gAABgAn9/AGABfwBgAn9+AX9g" +
+ 	"AAF/YAR/fn9/AX9gBn5/f39+fwF/YAR/fn5/AX9gA39+fgF/YAd/f39/fn5/AX9gCX9/f39/fn5/fwF/YAd/f39/f39/AX9gAXwBfGAAAXxgBn5+fn5+fgF/" +
+ 	"YAZ/fn5+fn4AYAABfmAGfn5+fn5+AX5gBX5+fn5+AX5gBX5+fn5+AX9gAX4Bf2ABfgF+YAN+fn4Bf2ADf39/AGADfn9/AX5gA35/fwF/YAZ/f35/f38AYAN+" +
+ 	"fn8Bf2ADf35/AGADfn5/AGAIfn9/f39/f34Bf2ADf35/AX9gBX9/f39/AAKAAhMDaG9wBm1lbW9yeQIDAYCABARwcm9nBm1lbW9yeQIAAAV0cmFtcAV0YWJs" +
+ 	"ZQFwADIDaG9wBWNsb2NrA38AA2hvcAdjaGFubmVsA38ABndpbmRvdwJwYQN/AAZ3aW5kb3cCdmEDfgAGd2luZG93A2xlbgN/AARhcmdzAnBhA38ABGFyZ3ME" +
+-	"YXJnYwN/AARhcmdzCGFyZ3ZfbGVuA38ABGFyZ3MEZW52YwN/AARhcmdzB2Vudl9sZW4DfwAEYXJncwNjd2QDfwADaG9wA2hvcAAJA2hvcAVlbnRlcgAKA2hv" +
+-	"cAVsZWF2ZQAKA2hvcANjcHUAFANob3AGY3ljbGVzABUDogGgAQgICAgBFhcKGBkaGxwBBgYLCwIAHR4CAQIfAgMgCgwCAwMEAAAAAAEAAgkIAQEBASEBAAAi" +
+-	"Iw4EBwEOBAcNDQAPEAsBAQEMBgABAgAABgUDAwABABAkJQ8REg4CAgImBRMDBQcGAScAKAYFBAQACQEMAgUDAAAAAQAEBwQHDQ0AEAsBAQAAAwMAAA8REgIC" +
+-	"AgUTAwUHAAQEAAkMAgUDAAEGbxZ/ASMKC38BQQMLfgFCAAt+AUIAC34BQgALfgFCAAt+AUIAC38BQQALfwFBAAt/AUEAC34BQgALfgFCAAt/AUEAC38BQQAL" +
+-	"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" +
+-	"IAAQNiEBEAIZQQEkGwALIAELGwEBfwZAEAEgACABEDchAhACGUEBJBsACyACCx8BAX8GQBABIAAgASACIAMQPCEEEAIZQQEkGwALIAQLIQEBfwZAEAEgACAB" +
+-	"IAIgAyAEED0hBRACGUEBJBsACyAFCx8BAX8GQBABIAAgASACIAMQQCEEEAIZQQEkGwALIAQLIQEBfwZAEAEgACABIAIgAyAEEEEhBRACGUEBJBsACyAFCx8B" +
+-	"AX8GQBABIAAgASACIAMQQiEEEAIZQQEkGwALIAQLHwEBfwZAEAEgACABIAIgAxBDIQQQAhlBASQbAAsgBAsbAQF/BkAQASAAIAEQRCECEAIZQQEkGwALIAIL" +
+-	"HQEBfwZAEAEgACABIAIQRiEDEAIZQQEkGwALIAMLGwEBfwZAEAEgACABEEchAhACGUEBJBsACyACCxkBAX8GQBABIAAQSCEBEAIZQQEkGwALIAELGQEBfwZA" +
+-	"EAEgABBJIQEQAhlBASQbAAsgAQsbAQF/BkAQASAAIAEQUCECEAIZQQEkGwALIAILGwEBfwZAEAEgACABEFEhAhACGUEBJBsACyACCyEBAX8GQBABIAAgASAC" +
+-	"IAMgBBBUIQUQAhlBASQbAAsgBQshAQF/BkAQASAAIAEgAiADIAQQVSEFEAIZQQEkGwALIAULGwEBfwZAEAEgACABEFYhAhACGUEBJBsACyACCxsBAX8GQBAB" +
+-	"IAAgARBYIQIQAhlBASQbAAsgAgsfAQF/BkAQASAAIAEgAiADEFwhBBACGUEBJBsACyAECyUBAX8GQBABIAAgASACIAMgBCAFIAYQXSEHEAIZQQEkGwALIAcL" +
+-	"KQEBfwZAEAEgACABIAIgAyAEIAUgBiAHIAgQXiEJEAIZQQEkGwALIAkLHQEBfwZAEAEgACABIAIQYCEDEAIZQQEkGwALIAMLHQEBfwZAEAEgACABIAIQYSED" +
+-	"EAIZQQEkGwALIAMLHQEBfwZAEAEgACABIAIQYiEDEAIZQQEkGwALIAMLIwEBfwZAEAEgACABIAIgAyAEIAUQZCEGEAIZQQEkGwALIAYLJQEBfwZAEAEgACAB" +
+-	"IAIgAyAEIAUgBhBlIQcQAhlBASQbAAsgBwshAQF/BkAQASAAIAEgAiADIAQQZiEFEAIZQQEkGwALIAULIwEBfwZAEAEgACABIAIgAyAEIAUQZyEGEAIZQQEk" +
+-	"GwALIAYLIQEBfwZAEAEgACABIAIgAyAEEGghBRACGUEBJBsACyAFCxsBAX8GQBABIAAgARBsIQIQAhlBASQbAAsgAgsfAQF/BkAQASAAIAEgAiADEHAhBBAC" +
+-	"GUEBJBsACyAECx8BAX8GQBABIAAgASACIAMQcSEEEAIZQQEkGwALIAQLGwEBfwZAEAEgACABEHIhAhACGUEBJBsACyACCxMABkAQASAAEHMQAhlBASQbAAsL" +
+-	"FwEBfwZAEAEQdSEAEAIZQQEkGwALIAALHQEBfwZAEAEgACABIAIQdiEDEAIZQQEkGwALIAMLIwEBfwZAEAEgACABIAIgAyAEIAUQdyEGEAIZQQEkGwALIAYL" +
+-	"IQEBfwZAEAEgACABIAIgAyAEEHghBRACGUEBJBsACyAFCxsBAX8GQBABIAAgARB5IQIQAhlBASQbAAsgAgsZAQF/BkAQASAAEGohARACGUEBJBsACyABCwuW" +
+-	"AQUBEmt3d2FzaTogd2FybmluZzogIgENIiBtYXkgbWVhbiAuLwEFIG9yIC8BKSAoYSBXQVNJIHByb2dyYW0gY2Fubm90IHNheSB3aGljaCk7IHVzZWQgAT4u" +
+-	"IEtXV0FTSV9DV0Q9YXV0bywgcm9vdCwgY3dkIG9yIG9mZiBjaG9vc2VzIGFuZCBzaWxlbmNlcyB0aGlzCg==";
++	"YXJnYwN/AARhcmdzCGFyZ3ZfbGVuA38ABGFyZ3MEZW52YwN/AARhcmdzB2Vudl9sZW4DfwAEYXJncwNjd2QDfwADaG9wA2hvcAAKA2hvcAVlbnRlcgAIA2hv" +
++	"cAVsZWF2ZQAIA2hvcANjcHUAFANob3AGY3ljbGVzABUDowGhAQkJCQkBFhcIGBkaGxwBBgYLCwIAHR4CAQIfAgMgCAwCAwMEAAAAAAEAAgoICQEBAQEhAQAA" +
++	"IiMOBAcBDgQHDQ0ADxALAQEBDAYAAQIAAAYFAwMAAQAQJCUPERIOAgICJgUTAwUHBgEnACgGBQQEAAoBDAIFAwAAAAEABAcEBw0NABALAQEAAAMDAAAPERIC" +
++	"AgIFEwMFBwAEBAAKDAIFAwABBm8WfwEjCgt/AUEDC34BQgALfgFCAAt+AUIAC34BQgALfgFCAAt/AUEAC38BQQALfwFBAAt+AUIAC34BQgALfwFBAAt/AUEA" +
++	"C38BQQALfwFBAAt/AUEAC34BQgALfgFCAAt/AUEAC34BQgALfgFCAAsHEwIGYnJva2VuAxsGZm9yZ2V0ADAJXQEAQQALMih7KnwtLn1+f4ABgQGCAYMBhAGF" +
++	"AUaGAYcBiAGJAYoBiwGMAY0BjgGPAVqQAZEBkgGTAZQBlQGWAZcBmAGZAZoBbJsBnAGdAZ4BnwF1oAGhAaIBowGkAQwBBQqLSKEBEgAjASAANgKQASMBIAE2" +
++	"ApQBCxIAIwEgADYCmAEjASABNgKcAQsSACMBIAA2AqABIwEgATYCpAELEgAjASAANgKoASMBIAE2AqwBCwsAIABBgICAgHhyC0ABAX8jASMSQQZ0aiEGIAYg" +
++	"ADcDwAEgBiABNwPIASAGIAI3A9ABIAYgAzcD2AEgBiAENwPgASAGIAU3A+gBIAYLIgAgASACIAMgBCAFQgAQChojEyAAIxJ0ciQTIxJBAWokEgsKAEEAJBJB" +
++	"ACQTCwgAIwEpA/gBC4ABAQJ/IAAgASACIAMgBCAFEAohBiMBIxJBAWo2ArABIwEjEzYCtAEgAELeAFEQACAAQt4AUQRAAAtBAEEAEAVBAEEAEAZBAEEAEAdB" +
++	"AEEAEAhBACQUIxIEQCMBKAK4ASEHIAcjEkkEQEEBJBQjASAHQQZ0aiEGCxAMCyAGKQP4AQsQACAAIAEgAiADIARCABAOCxIAIAAgASACIAMgBEIAEA4QEQsh" +
++	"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" +
++	"aXMK";
+ 
+ /** @internal What keeps V8's wrappers of the shim's imports (prog-keep.wat), base64. */
+ export const progKeepWasm =
+diff --git a/js/core/prog-shim.wat b/js/core/prog-shim.wat
+index 1b12c4e..356d617 100644
+--- a/js/core/prog-shim.wat
++++ b/js/core/prog-shim.wat
+@@ -97,7 +97,7 @@
+   ;; Only the program changes its flags: the carrier opened it for the program alone.
+   (global $prestat (mut i64) (i64.const 0))
+   (global $prerights (mut i64) (i64.const 0))
+-  ;; What descriptors 0 to 31 and 32 to 63 are, 2 bits each: 0 not known, 1 a regular file, 2 a socket, 3 no socket.
++  ;; What descriptors 0 to 31 and 32 to 63 are, 2 bits each: 0 not known, 1 a regular file or a character device, 2 a socket, 3 no socket.
+   (global $kinds (mut i64) (i64.const 0))
+   (global $kinds32 (mut i64) (i64.const 0))
+   ;; Those of 0 to 63 that are no regular file, a bit each.
+@@ -495,6 +495,11 @@
+       (then (global.set $kinds (i64.and (global.get $kinds) (local.get $keep))))
+       (else (if (i32.lt_u (local.get $fd) (i32.const 64))
+         (then (global.set $kinds32 (i64.and (global.get $kinds32) (local.get $keep))))))))
++  ;; The program closed or replaced descriptors by system calls of its own.
++  (func (export "forget")
++    (global.set $kinds (i64.const 0))
++    (global.set $kinds32 (i64.const 0))
++    (global.set $others (i64.const 0)))
+   (func $learn (param $fd i32) (param $kind i32)
+     (local $v i64)
+     (call $forget (local.get $fd))
+@@ -514,7 +519,7 @@
+     (local $v i32) (local $fmt i32)
+     (if (call $fstat (local.get $fd)) (then (return (i32.const 3))))
+     (local.set $fmt (call $filetype))
+-    (local.set $v (select (i32.const 1) (select (i32.const 2) (i32.const 3) (i32.eq (local.get $fmt) (i32.const 6))) (i32.eq (local.get $fmt) (i32.const 4))))
++    (local.set $v (select (i32.const 1) (select (i32.const 2) (i32.const 3) (i32.eq (local.get $fmt) (i32.const 6))) (i32.or (i32.eq (local.get $fmt) (i32.const 4)) (i32.eq (local.get $fmt) (i32.const 2)))))
+     (call $learn (local.get $fd) (local.get $v))
+     (if (i32.and (i32.lt_u (local.get $fd) (i32.const 64)) (i32.ne (local.get $v) (i32.const 1)))
+       (then (global.set $others (call $set_bit (global.get $others) (local.get $fd) (i32.const 1)))))
+@@ -610,7 +615,8 @@
+     (i32.wrap_i64 (select (local.get $left) (local.get $room) (i64.lt_u (local.get $left) (local.get $room)))))
+ 
+   ;; read() ($nr 63) or pread64() (67). More than the window holds takes more than one call, for a
+-  ;; regular file only: another read of anything else could wait for data after some has come.
++  ;; regular file or a device only (/dev/zero gives all that is asked for): another read of anything else
++  ;; could wait for data after some has come.
+   (func $rd (param $nr i64) (param $fd i32) (param $iov i32) (param $n i32) (param $off i64) (param $out i32) (result i32)
+     (local $e i32) (local $all i64) (local $done i64) (local $take i32) (local $r i64)
+     (if (call $bad (local.get $out) (i64.const 4)) (then (return (i32.const 21))))
+diff --git a/js/core/prog-worker.ts b/js/core/prog-worker.ts
+index 64105fc..7ecb4bb 100644
+--- a/js/core/prog-worker.ts
++++ b/js/core/prog-worker.ts
+@@ -36,6 +36,7 @@
+ // Universal: no node: imports, no DOM.
+ 
+ import { progKeepWasm, progShimWasm, progTrampWasm } from "./prog-shim.ts";
++import { directImports, type DirectCalls, type WasiProgramPort } from "./wasi-program.ts";
+ import { endedBy, threadCpuUs, WASI_MEMORY } from "./wasi-common.ts";
+ 
+ /**
+@@ -61,6 +62,8 @@ export const CALLS_MAX = 5, CLOCK_BYTES = 24;
+ export const LINKED = 1, EXITED = 2;
+ /** @internal ... its thread died; its last call may still be under way (SMP: the kernel's KW_PROG_DEAD). */
+ export const DEAD = 3;
++/** @internal ... its process became another program by execve(): it only unwinds (the kernel's KW_PROG_UNWINDS). */
++export const UNWINDS = 4;
+ /** @internal The channel's size, and with one CPU where the window's copy is. */
+ export const WINDOW = 4096;
+ /** @internal A worker's gate: it may use the kernel's memory, it does, it never will again; it does, and is to shut it then. */
+@@ -96,7 +99,11 @@ export interface DirectStart {
+ 	args: { pa: number; argc: number; argvLen: number; envc: number; envLen: number; cwd: number };
+ }
+ 
+-const ENOEXEC = 8, ENOMEM = 12;
++/** Of arm64: those that make a descriptor another file's. */
++const NR_dup3 = 24, NR_close = 57, NR_close_range = 436;
++const E2BIG = 7, ENOEXEC = 8, ENOMEM = 12, EFAULT = 14, EINVAL = 22;
++/** struct kwprog_args' size without its strings, and the number of a call for the carrier (uapi/linux/kwprog.h). */
++const ARGS_HEADER = 32, KWPROG_UPCALL = 0x10000;
+ /** @internal The exit status of a program that trapped, as kwwasi's. */
+ export const TRAP_STATUS = 134;
+ /** At most this much of a trap's message (bytes). */
+@@ -210,7 +217,7 @@ const constant = (value: number | bigint): WebAssembly.Global =>
+ 	new WebAssembly.Global({ value: typeof value === "bigint" ? "i64" : "i32" } as WebAssembly.GlobalDescriptor, value);
+ 
+ /** @internal Run a program to its end. */
+-export function runDirect(start: DirectStart): void {
++export function runDirect(start: DirectStart, port: WasiProgramPort): void {
+ 	const { module, memoryType, memory, channel, window, args } = start, { buffer } = memory;
+ 	const ctl = new Int32Array(buffer, channel, WINDOW >> 2), words = new Int32Array(buffer);
+ 	const bell = start.bell && new Int32Array(start.bell), gate = start.gate && new Int32Array(start.gate);
+@@ -282,6 +289,96 @@ export function runDirect(start: DirectStart): void {
+ 		return ended ? 0 : result(buffer, channel);
+ 	};
+ 
++	/**
++	 * A program for Linux (POSIX_MODULE, LINUX_MODULE; SMP only): its system
++	 * calls go to the kernel as they are, with their buffers in the window, and
++	 * everything else to the carrier, which RUN returns to for that (KWPROG_UPCALL).
++	 */
++	const k8 = new Uint8Array(buffer), k32 = new Uint32Array(buffer), at32 = (channel + CALL) >>> 2, header = (args.pa - ARGS_HEADER) >>> 2;
++	const vaOf = (off: number) => Number(window.va) + off;
++	const put64 = (at: number, v: number) => {
++		k32[at] = v >>> 0;
++		k32[at + 1] = Math.floor(v / 2 ** 32);
++	};
++	/** Post the call at CALL, whose number and arguments are there; its result. */
++	const post = (nr: number): bigint => {
++		put64(at32, nr);
++		k32[(channel + COUNT) >>> 2] = 1;
++		k32[(channel + FAIL) >>> 2] = 0;
++		hop(0);
++		return new BigInt64Array(buffer, channel + CALL + CALL_RET, 1)[0]!;
++	};
++	let forget: (() => void) | undefined;
++	const direct: DirectCalls = {
++		syscall(nr, n, argp) {
++			if (nr === NR_close || nr === NR_dup3 || nr === NR_close_range) forget?.();
++			const mem = progMemory!.buffer, u8 = new Uint8Array(mem), a = new Uint32Array(mem, argp, n * 4);
++			let used = 0;
++			for (let i = 0; i < n; i++) {
++				const kind = a[i * 4]!, len = a[i * 4 + 1]!, ptr = a[i * 4 + 2]!;
++				if (kind > 3) return BigInt(-EINVAL);
++				if (!kind || !ptr) continue;
++				if (ptr + len > u8.length) return BigInt(-EFAULT);
++				used += (len + 15) & ~15;
++			}
++			if (used > window.len) return BigInt(-E2BIG);
++			enter();
++			used = 0;
++			for (let i = 0; i < 6; i++) {
++				const at = at32 + 2 + i * 2, kind = i < n ? a[i * 4]! : 0, ptr = i < n ? a[i * 4 + 2]! : 0;
++				if (!kind || !ptr) {
++					k32[at] = ptr;
++					k32[at + 1] = kind || i >= n ? 0 : a[i * 4 + 3]!;
++					continue;
++				}
++				// An output's bytes too: what the call does not write stays as it was.
++				const len = a[i * 4 + 1]!;
++				k8.set(u8.subarray(ptr, ptr + len), window.pa + used);
++				put64(at, vaOf(used));
++				used += (len + 15) & ~15;
++			}
++			const r = post(nr);
++			used = 0;
++			for (let i = 0; i < n; i++) {
++				const kind = a[i * 4]!, len = a[i * 4 + 1]!, ptr = a[i * 4 + 2]!;
++				if (!kind || !ptr) continue;
++				if (kind & 2) u8.set(k8.subarray(window.pa + used, window.pa + used + len), ptr);
++				used += (len + 15) & ~15;
++			}
++			leave();
++			return r;
++		},
++		upcall(head, tail) {
++			let at = window.pa;
++			const failed = (e: number) => new Uint8Array(new Int32Array([e]).buffer);
++			if (tail.reduce((n, t) => n + t.length, head.length) > window.len) return failed(E2BIG);
++			enter();
++			k8.set(head, at);
++			at += head.length;
++			for (const t of tail) {
++				k8.set(t, at);
++				at += t.length;
++			}
++			k32[header + 7] = window.pa - (args.pa - ARGS_HEADER);
++			const n = Number(post(KWPROG_UPCALL));
++			if (Atomics.load(ctl, state) === UNWINDS) {
++				ctl[PAGES >> 2] = progMemory!.buffer.byteLength / 65536;
++				ended = true;
++				leaveTo(SHUT);
++				throw new Error("unkernel: the process is another program");
++			}
++			const body = n < 0 ? failed(-n) : k8.slice(window.pa, window.pa + n);
++			leave();
++			return body;
++		},
++		signals: () => {
++			enter();
++			const some = Atomics.load(k32, header + 5) !== 0;
++			leave();
++			return some;
++		},
++	};
++
+ 	// As the kernel's threads compute it (wasi.ts, cpu.ts), so that no clock is behind another.
+ 	const originDelta = performance.timeOrigin - start.clocksource.timeOrigin, offset = new Float64Array(start.clocksource.offset);
+ 	const cpu0 = threadCpuUs?.() ?? 0, time0 = performance.now();
+@@ -290,12 +387,16 @@ export function runDirect(start: DirectStart): void {
+ 		const { table, ...all } = new WebAssembly.Instance(trampModule()).exports;
+ 		const wasi = Object.fromEntries(Object.entries(wasiImports(new Map(Object.entries(all)))).map(([module, fns]) => [module, Object.fromEntries(fns)]));
+ 		const imported = memoryType && new WebAssembly.Memory(memoryType);
++		const linux = directImports(module, port, direct);
++		if (linux && !gate) throw new RangeError("a program for Linux needs a kernel with several CPUs");
+ 		const program = new WebAssembly.Instance(module, {
+ 			...wasi,
++			...linux?.imports,
+ 			...(imported ? { [WASI_MEMORY.module]: { [WASI_MEMORY.name]: imported } } : {}),
+ 		} as WebAssembly.Imports).exports;
+ 		progMemory = imported ?? program.memory as WebAssembly.Memory;
+-		broken = new WebAssembly.Instance((shim ??= new WebAssembly.Module(shimBytes())), {
++		linux?.setMemory(progMemory);
++		const shimmed = new WebAssembly.Instance((shim ??= new WebAssembly.Module(shimBytes())), {
+ 			hop: {
+ 				memory, channel: constant(channel), clock: constant(start.clock),
+ 				...shimImports({
+@@ -313,7 +414,9 @@ export function runDirect(start: DirectStart): void {
+ 				pa: constant(args.pa), argc: constant(args.argc), argv_len: constant(args.argvLen), envc: constant(args.envc), env_len: constant(args.envLen),
+ 				cwd: constant(args.cwd),
+ 			},
+-		} as WebAssembly.Imports).exports.broken as WebAssembly.Global;
++		} as WebAssembly.Imports).exports;
++		broken = shimmed.broken as WebAssembly.Global;
++		forget = shimmed.forget as () => void;
+ 		run = program._start as () => void;
+ 	} catch (e) {
+ 		const room = new Uint8Array(MESSAGE_MAX);
+diff --git a/js/core/prog.ts b/js/core/prog.ts
+index b1716d3..772f187 100644
+--- a/js/core/prog.ts
++++ b/js/core/prog.ts
+@@ -16,6 +16,7 @@
+ 
+ import { ProgServer, RUNNING_MAX } from "./prog-serve.ts";
+ import { isProvided, shimBytes } from "./prog-worker.ts";
++import { HOST_FUNCTIONS } from "./wasi-program.ts";
+ import { type Compiled, importedMemory, ModuleCache, tooMany, wasiSharedChannelAvailable } from "./wasi-exec.ts";
+ import { WASI_MEMORY } from "./wasi-common.ts";
+ import type { WasiProgramEndpoint } from "./wasi-program.ts";
+@@ -65,7 +66,7 @@ export interface ProgStats {
+  * chooses, whose wrapper nothing keeps (shimImports()).
+  */
+ function foreign({ module, name, kind }: WebAssembly.ModuleImportDescriptor): string | undefined {
+-	const known = kind === "function" ? isProvided(module, name)
++	const known = kind === "function" ? isProvided(module, name) || !!HOST_FUNCTIONS.get(module)?.includes(name)
+ 		: kind === "memory" && module === WASI_MEMORY.module && name === WASI_MEMORY.name;
+ 	return known ? undefined : `it imports ${module}.${name}`;
+ }
+diff --git a/js/core/shm.ts b/js/core/shm.ts
+index ba653a4..36dcc57 100644
+--- a/js/core/shm.ts
++++ b/js/core/shm.ts
+@@ -562,6 +562,44 @@ export class ShmShareServer {
+ 	}
+ }
+ 
++/** Another thread's access to one export, as ShmInPlace has it: `f` runs while the pages are held, unless they are gone (false). */
++export class ShmPinned {
++	readonly mem: Uint8Array;
++	readonly words: Int32Array;
++	#tok: Int32Array;
++	#pin: Int32Array;
++	#place: ShmPlace;
++	constructor(memory: SharedArrayBuffer, table: SharedArrayBuffer, place: ShmPlace) {
++		this.mem = new Uint8Array(memory);
++		this.words = new Int32Array(memory);
++		this.#tok = new Int32Array(table, 0, SHARE_SLOTS);
++		this.#pin = new Int32Array(table, SHARE_SLOTS * 4, SHARE_SLOTS);
++		this.#place = place;
++	}
++	/** Where the export starts in the kernel's memory. */
++	get start(): number {
++		return this.#place.runAddr[0]!;
++	}
++	hold(f: () => void): boolean {
++		const { slot, token } = this.#place;
++		Atomics.store(this.#pin, slot, 1);
++		try {
++			if (Atomics.load(this.#tok, slot) !== token) return false;
++			f();
++			return true;
++		} finally {
++			Atomics.store(this.#pin, slot, 0);
++			Atomics.notify(this.#pin, slot);
++		}
++	}
++	write(offset: number, data: Uint8Array): void {
++		eachRun(this.#place, offset, data.length, (a, pos, n) => this.mem.set(data.subarray(pos, pos + n), a));
++	}
++	read(offset: number, out: Uint8Array): void {
++		copyOut(this.mem, this.#place, offset, out.length, out, "read");
++	}
++}
++
+ /**
+  * The owner's side: the kernel's memory and the slot table from the worker,
+  * and the places of the exports it opened. read() and views() pin the slot
+@@ -589,6 +627,11 @@ export class ShmInPlace {
+ 		if (!this.#closed) this.#places.set(id, place);
+ 	}
+ 
++	/** What another thread of the host needs for the same access (RingClient, wasi-program.ts): to the kernel's memory, and to an export once it is opened. */
++	share(id?: number): { memory: SharedArrayBuffer; table: SharedArrayBuffer; place?: ShmPlace } {
++		return { memory: this.#mem.buffer as SharedArrayBuffer, table: this.#tok.buffer as SharedArrayBuffer, place: id === undefined ? undefined : this.#places.get(id) };
++	}
++
+ 	/** The export is gone. */
+ 	drop(id: number): void {
+ 		this.#places.delete(id);
+@@ -798,6 +841,8 @@ export interface ShmLocal {
+ 	read(id: number, offset: number, length: number, out?: Uint8Array): Uint8Array;
+ 	write(id: number, offset: number, data: Uint8Array): void;
+ 	views(id: number, offset: number, length: number): Uint8Array[];
++	/** ShmInPlace.share() (worker mode). */
++	share?(id?: number): { memory: SharedArrayBuffer; table: SharedArrayBuffer; place?: ShmPlace };
+ }
+ 
+ /** How a ShmClient runs calls: on ShmDevice (inline) or across to the worker. */
+diff --git a/js/core/wasi-exec.ts b/js/core/wasi-exec.ts
+index eef889f..ed30f02 100644
+--- a/js/core/wasi-exec.ts
++++ b/js/core/wasi-exec.ts
+@@ -61,11 +61,12 @@
+ 
+ import type { Vsock, VsockConnection, VsockListener } from "./vsock.ts";
+ import {
+-	CH_CPU0, CH_DATA, CH_INITIAL, CH_WAITED, CH_WAITING, CH_LEN, CH_MAX, CH_REP, CH_REQ, CH_SIGNAL, CH_SPAWNED, channelRoom, CPU_BYTES, CPU_DONE, CPU_LIVE, Enc, EV_SIGNAL, H_CPU, hostClockNs,
+-	HOST_FUNCTIONS, OP_DATA, OP_END, OP_EXIT, OP_EXTEND, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, POSIX_MODULE, type ProgramClock, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
+-	type WasiFromProgram, type WasiProgramEndpoint, type WasiToProgram,
++	CH_CPU0, CH_DATA, CH_INITIAL, CH_WAITED, CH_WAITING, CH_LEN, CH_MAX, CH_REP, CH_REQ, CH_SIGNAL, CH_SPAWNED, channelRoom, CPU_BYTES, CPU_DONE, CPU_LIVE, Enc, EV_SIGNAL, H_CPU, H_LATE, hostClockNs,
++	HOST_FUNCTIONS, OP_DATA, OP_END, OP_EXIT, OP_EXTEND, OP_MODULE, OP_REPLY, OP_RING, OP_START, OP_THREAD, POSIX_MODULE, type ProgramClock, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
++	type RingShare, type WasiFromProgram, type WasiProgramEndpoint, type WasiToProgram,
+ } from "./wasi-program.ts";
+ import { sharedMemoryAvailable } from "./worker-shared.ts";
++import type { Shm, ShmClient } from "./shm.ts";
+ import { errorText } from "./output.ts";
+ 
+ export type { WasiFromProgram, WasiImportContext, WasiImportFactory, WasiProgramEndpoint, WasiProgramPort, WasiToProgram } from "./wasi-program.ts";
+@@ -81,6 +82,12 @@ export interface WasiExecOptions {
+ 	log?: (msg: string) => void;
+ 	/** Workers kept for the next program once theirs ended by itself (default 2). */
+ 	idleWorkers?: number;
++	/**
++	 * The machine's `vm.shm` (the shm option): on an SMP kernel with the shared
++	 * transport a program's requests then go through memory that its worker
++	 * and kwwasi share, about ten times faster (kwwasi.c, "The ring").
++	 */
++	shm?: Shm;
+ 	/**
+ 	 * Compiled modules kept, least recently used dropped first: at most
+ 	 * `count` (default 16) and `bytes` of module files (default 512 MiB; the
+@@ -253,7 +260,7 @@ export function serveWasiProgramsWith(vsock: Vsock, opts: WasiExecOptions & Wasi
+ 			throw new TypeError(`serveWasiPrograms: the import module ${mod} is the host's own`);
+ 		imports.set(mod, new URL(url).href);
+ 	}
+-	const ctx: RunContext = { log, maxModule, stats, busy, cache, pool, shared, imports, programs: new Map() };
++	const ctx: RunContext = { log, maxModule, stats, busy, cache, pool, shared, shm: opts.shm as ShmClient | undefined, imports, programs: new Map() };
+ 	const listener: VsockListener = vsock.listen(port, (conn) => {
+ 		void accept(conn, ctx).catch((e) => log(`[wasi] ${errorText(e)}`));
+ 	});
+@@ -285,6 +292,8 @@ class Busy {
+ 	}
+ }
+ 
++/** Room for a ring's page list: 33 pages, each a run of its own at worst. */
++const RING_PLACE_BYTES = 4096;
+ const nsToMs = (ns: bigint) => Number(ns) / 1e6;
+ 
+ interface RunContext {
+@@ -295,6 +304,7 @@ interface RunContext {
+ 	cache: ModuleCache;
+ 	pool: WorkerPool;
+ 	shared: boolean;
++	shm: ShmClient | undefined;
+ 	/** The embedder's import modules (WasiExecOptions.imports): their URLs. */
+ 	imports: Map<string, string>;
+ 	/** Running programs by their token (MODULE gave it to kwwasi; its THREAD frames bring it back). */
+@@ -856,10 +866,11 @@ class Link {
+ 	 * One request to kwwasi: its REPLY body, or null when it is stopped or
+ 	 * broken. `place` gives where the body goes (the shared channel), else
+ 	 * it is a buffer of its own (transferable); undefined from it: no room.
++	 * No `frame`: the request is made already, through the ring.
+ 	 * The thread waits meanwhile; it computes again once the body is handed
+ 	 * back (the caller does that at once).
+ 	 */
+-	async request(frame: Uint8Array, place?: (len: number) => Uint8Array | undefined): Promise<Uint8Array | null> {
++	async request(frame: Uint8Array | null, place?: (len: number) => Uint8Array | undefined): Promise<Uint8Array | null> {
+ 		if (this.stopped) return null;
+ 		this.running(false);
+ 		try {
+@@ -868,9 +879,9 @@ class Link {
+ 			this.running(true);
+ 		}
+ 	}
+-	async #request(frame: Uint8Array, place?: (len: number) => Uint8Array | undefined): Promise<Uint8Array | null> {
++	async #request(frame: Uint8Array | null, place?: (len: number) => Uint8Array | undefined): Promise<Uint8Array | null> {
+ 		this.#ctx.stats.requests++;
+-		this.send(frame);
++		if (frame) this.send(frame);
+ 		const { h, len } = await (this.#next ?? this.#head());
+ 		let body: Uint8Array | null = null;
+ 		if (len >= 4) {
+@@ -906,14 +917,57 @@ class Link {
+ 				if (this.#ctl) Atomics.store(this.#ctl, CH_SIGNAL, 1);
+ 				continue;
+ 			}
++			if (op === OP_RING && len === 4) {
++				const id = await this.reader.exact(4);
++				if (id) void this.#ringPlace(view(id).getUint32(0, true)).catch(() => {});
++				continue;
++			}
+ 			return { h, len: op === OP_REPLY ? len : -1 };
+ 		}
+ 	}
++	/** What the worker needs for the ring (RingShare), or undefined: requests go over the connection. Asks kwwasi for one. */
++	ring(): RingShare | undefined {
++		const s = this.#ctl && this.#ctx.shm?.backend.local?.share?.();
++		if (!s) return undefined;
++		this.#place = new SharedArrayBuffer(RING_PLACE_BYTES);
++		this.send(new Enc().frame(OP_RING));
++		return { memory: s.memory, table: s.table, place: this.#place };
++	}
++	#place: SharedArrayBuffer | undefined;
++	/** kwwasi's ring is export `id`: tell the worker where its pages are. */
++	async #ringPlace(id: number): Promise<void> {
++		const shm = this.#ctx.shm;
++		if (!shm || !this.#place) return;
++		await shm.openId(id);
++		const place = shm.backend.local?.share?.(id).place;
++		if (!place) return;
++		const { slot, token, size, writable } = place;
++		const b = utf8.encode(JSON.stringify({ slot, token, size, writable, runOff: [...place.runOff], runAddr: [...place.runAddr], runLen: [...place.runLen] }));
++		if (b.length > RING_PLACE_BYTES - 4) return;
++		new Uint8Array(this.#place, 4).set(b);
++		Atomics.store(new Int32Array(this.#place, 0, 1), 0, b.length);
++	}
+ 	/** The next REPLY's header, read ahead: for the program's own connection when it imports the process module, as its signals come between requests too. */
+ 	#next: Promise<{ h: boolean; len: number }> | undefined;
+ 	watch(): void {
+ 		this.#next = this.#head();
+ 	}
++	/** The request (CH_REQ) that the channel's worker waits in, or 0. */
++	#owed = 0;
++	/**
++	 * After stop(): let the worker go that waits for a reply which does not
++	 * come any more, as kwwasi called execve() or was killed. An empty reply
++	 * ends its program as proc_exit() does ("exit" follows). False: it does
++	 * not wait, or cannot be told.
++	 */
++	dismiss(): boolean {
++		const ctl = this.#ctl;
++		if (!ctl || !this.#owed) return false;
++		Atomics.store(ctl, CH_LEN, 0);
++		Atomics.store(ctl, CH_REP, this.#owed);
++		Atomics.notify(ctl, CH_REP);
++		return true;
++	}
+ 	/** How many of this thread's thread-spawns returned a tid (CH_SPAWNED). */
+ 	spawned(): number {
+ 		return this.#ctl ? Atomics.load(this.#ctl, CH_SPAWNED) : 0;
+@@ -949,12 +1003,13 @@ class Link {
+ 		const serve = async () => {
+ 			let seen = 0;
+ 			for (;;) {
++				this.#owed = 0;
+ 				const w = Atomics.waitAsync(ctl, CH_REQ, seen);
+ 				if (w.async) await w.value;
+ 				if (this.stopped) return;
+ 				const seq = Atomics.load(ctl, CH_REQ);
+ 				if (seq === seen) continue;
+-				seen = seq;
++				this.#owed = seen = seq;
+ 				const len = Atomics.load(ctl, CH_LEN);
+ 				let n: number;
+ 				if (this.cpu && len === 8 && op[0] === H_CPU) {
+@@ -966,7 +1021,7 @@ class Link {
+ 					n = 12;
+ 				} else {
+ 					// The reply is read straight into the channel, over the request.
+-					const body = await this.request(new Uint8Array(channel, CH_DATA, len), (n) => channelRoom(channel, n) ? new Uint8Array(channel, CH_DATA, n) : undefined);
++					const body = await this.request(len === 8 && op[0] === H_LATE ? null : new Uint8Array(channel, CH_DATA, len), (n) => channelRoom(channel, n) ? new Uint8Array(channel, CH_DATA, n) : undefined);
+ 					if (!body) return;
+ 					n = body.length;
+ 				}
+@@ -1142,11 +1197,11 @@ class Program {
+ 		};
+ 		void link.conn.closed.then(() => {
+ 			if (this.ended || part.done) return;
+-			ctx.log(`[wasi] ${this.name}: kwwasi went away; worker${this.#parts.size > 1 ? "s" : ""} terminated`);
+-			this.end();
++			const n = this.end();
++			if (n) ctx.log(`[wasi] ${this.name}: kwwasi went away; worker${n > 1 ? "s" : ""} terminated`);
+ 		});
+ 		const { module, memory: mem } = this.#compiled;
+-		const start: Extract<WasiToProgram, { t: "start" }> = { t: "start", module, name: this.name, ...this.#start, channel, thread, cpu: this.#cpu };
++		const start: Extract<WasiToProgram, { t: "start" }> = { t: "start", module, name: this.name, ...this.#start, channel, thread, cpu: this.#cpu, ring: thread || this.#memory ? undefined : link.ring() };
+ 		if (this.#memory) start.memory = this.#memory;
+ 		else if (mem) start.memoryType = { initial: mem.initial, maximum: mem.maximum };
+ 		const go = () => {
+@@ -1203,10 +1258,13 @@ class Program {
+ 	/**
+ 	 * The program has ended: `status` is sent as EXIT (none when kwwasi went
+ 	 * away); `by`: the worker whose thread ended by itself, kept for the next
+-	 * program. Every other worker is terminated, wherever it is.
++	 * program, as is the only one of a program whose kwwasi went away while it
++	 * waited for it (Link.dismiss()). Every other worker is terminated,
++	 * wherever it is; how many is returned.
+ 	 */
+-	end(status?: { code: number; msg: string }, by?: ProgramWorker): void {
+-		if (this.ended) return;
++	end(status?: { code: number; msg: string }, by?: ProgramWorker): number {
++		if (this.ended) return 0;
++		let terminated = 0;
+ 		this.ended = true;
+ 		const ctx = this.#ctx;
+ 		ctx.programs.delete(this.#token);
+@@ -1218,10 +1276,17 @@ class Program {
+ 				part.link.closeWrite();
+ 				ctx.stats.threads--;
+ 			}
+-			ctx.pool.release(part.worker, part.worker === by);
++			const { worker } = part;
++			if (!status && this.#parts.size === 1 && worker.alive && part.link.dismiss()) {
++				worker.on = { message: (m) => m.t === "exit" && ctx.pool.release(worker, true), gone: () => {} };
++				continue;
++			}
++			if (worker !== by) terminated++;
++			ctx.pool.release(worker, worker === by);
+ 		}
+ 		this.#parts.clear();
+ 		this.#held.clear();
++		return terminated;
+ 	}
+ }
+ 
+diff --git a/js/core/wasi-program.ts b/js/core/wasi-program.ts
+index d46c034..12db868 100644
+--- a/js/core/wasi-program.ts
++++ b/js/core/wasi-program.ts
+@@ -73,8 +73,10 @@ import { endedBy, threadCpuUs, WASI_MEMORY, WASI_MODULES, wasiErrno } from "./wa
+ 
+ export { endedBy, WASI_MEMORY, WASI_MODULES, wasiErrno };
+ 
++import { ShmPinned, type ShmPlace } from "./shm.ts";
++
+ /** @internal kwwasi.c's protocol version and the frames the owner handles. */
+-export const WASI_PROTOCOL_VERSION = 5;
++export const WASI_PROTOCOL_VERSION = 6;
+ export const OP_START = 1;
+ export const OP_REPLY = 2;
+ export const OP_EXIT = 3;
+@@ -84,6 +86,7 @@ export const OP_END = 6;
+ export const OP_THREAD = 7;
+ export const OP_EXTEND = 8;
+ export const EV_SIGNAL = 9;
++export const OP_RING = 10;
+ /** @internal The token in MODULE and THREAD frames (kwwasi.c TOKEN). */
+ export const WASI_TOKEN_BYTES = 16;
+ const R_READ = 16;
+@@ -153,7 +156,7 @@ export const HOST_FUNCTIONS: ReadonlyMap<string, readonly string[]> = new Map([
+ /** The most argument bytes one system call or spawn may carry (kwwasi.c LINUX_MAX). */
+ const LINUX_MAX = 1 << 20;
+ /** arm64's numbers of the system calls that this side makes or looks at. */
+-const SYS_dup3 = 24, SYS_fcntl = 25, SYS_close = 57, SYS_pipe2 = 59, SYS_kill = 129, SYS_sendmsg = 211, SYS_recvmsg = 212, SYS_wait4 = 260;
++const SYS_getcwd = 17, SYS_dup3 = 24, SYS_fcntl = 25, SYS_close = 57, SYS_pipe2 = 59, SYS_kill = 129, SYS_sendmsg = 211, SYS_recvmsg = 212, SYS_wait4 = 260;
+ const F_DUPFD_CLOEXEC = 1030;
+ /** R_SYSCALL's kinds of argument (kwwasi.c KIND_*). */
+ const IMM = 0, IN = 1, OUT = 2;
+@@ -205,6 +208,19 @@ export const CH_SIGNAL = 4, CH_SPAWNED = 5;
+  * the caller's (u64 ns), the finished ones' and the running ones' now.
+  */
+ export const H_CPU = 256;
++/** @internal Another: the reply to a request that went through the ring (Ring) comes over the connection. */
++export const H_LATE = 257;
++/**
++ * @internal The ring (kwwasi.c, "The ring"): the kernel's memory and the table
++ * of exports (ShmInPlace.share()), and `place`, where the owner writes the
++ * ring's ShmPlace once kwwasi has made one: Int32 length (0: none yet), then
++ * that many bytes of JSON.
++ */
++export interface RingShare { memory: SharedArrayBuffer; table: SharedArrayBuffer; place: SharedArrayBuffer }
++const RING_HEAD = 64, RING_DATA = 128 << 10;
++const REQ_WATCHED = 1, REQ_POSTED = 2;
++const REP_WATCHED = 0, REP_READY = 1, REP_ASLEEP = 2;
++const SYS_EXECVE = 221;
+ /**
+  * @internal A threaded program's CPU words ("start"'s `cpu`, 16 bytes):
+  * BigInt64 CPU_DONE, the CPU time of its threads that returned (ns), and
+@@ -444,6 +460,8 @@ export type WasiToProgram =
+ 		t: "start"; module: WebAssembly.Module; name: string; args: Uint8Array[]; env: Uint8Array[]; preopens: Array<[number, Uint8Array]>;
+ 		/** The shared channel (CH_*): requests go through it, not as messages, and the imports block instead of suspending. */
+ 		channel?: SharedArrayBuffer;
++		/** With the channel, on an SMP kernel with kwshm: requests can skip the owner. */
++		ring?: RingShare;
+ 		/** env.memory when the module imports a shared one (the owner made it; every thread gets it). */
+ 		memory?: WebAssembly.Memory;
+ 		/** env.memory's limits when the module imports one that is not shared (made here). */
+@@ -525,18 +543,40 @@ export function serveWasiProgram(port: WasiProgramPort): void {
+ 	let prog: Program | undefined;
+ 	port.listen((msg) => {
+ 		if (msg.t === "start" && !prog) {
+-			const p = prog = new Program(port, msg.args, msg.env, new Map(msg.preopens), msg.channel);
++			const p = prog = new Program(port, msg.args, msg.env, new Map(msg.preopens), msg.channel, msg.ring);
+ 			void p.run(msg).finally(() => {
+ 				if (prog === p) prog = undefined;
+ 			});
+ 		} else if (msg.t === "start-direct" && !prog) {
+-			runDirect(msg);
++			runDirect(msg, port);
+ 		} else if (msg.t === "reply") {
+ 			prog?.reply(msg.body);
+ 		}
+ 	});
+ }
+ 
++/**
++ * @internal How a program for Linux reaches its process when the kernel serves
++ * it (prog-worker.ts): a system call as Linux has it (`args`: n struct ul_arg
++ * at that address), any other request as kwwasi's frame, whose reply's body
++ * this gives, and whether a signal came that the program has not taken.
++ */
++export interface DirectCalls {
++	syscall(nr: number, n: number, args: number): bigint;
++	upcall(head: Uint8Array, tail: Uint8Array[]): Uint8Array;
++	signals(): boolean;
++}
++/** @internal The functions of POSIX_MODULE and LINUX_MODULE that `module` imports, over `direct`; `memory` is set once there is one. */
++export function directImports(module: WebAssembly.Module, port: WasiProgramPort, direct: DirectCalls): { imports: WebAssembly.Imports; setMemory(m: WebAssembly.Memory): void } | undefined {
++	if (!WebAssembly.Module.imports(module).some((i) => HOST_FUNCTIONS.has(i.module))) return undefined;
++	const p = new Program(port, [], [], new Map());
++	const all = p.directTo(direct).imports(module);
++	return {
++		imports: Object.fromEntries(Object.entries(all).filter(([m]) => HOST_FUNCTIONS.has(m))) as WebAssembly.Imports,
++		setMemory: (m) => { p.memory = m; },
++	};
++}
++
+ interface Reply {
+ 	/** The errno as WASI's, and as Linux's. */
+ 	err: number;
+@@ -558,6 +598,10 @@ class Program {
+ 	#ch: SharedArrayBuffer | undefined;
+ 	#ctl: Int32Array | undefined;
+ 	#seq = 0;
++	/** The ring's place to come (#share), then the ring. */
++	#share: RingShare | undefined;
++	#sharePlace: Int32Array | undefined;
++	#ring: ShmPinned | undefined;
+ 	#clock: ProgramClock = { real: 0n, mono: 0n, start: 0n };
+ 	/** The guest's clocks less performance.now() (ns): realtime's, and monotonic's as a number (exact below 2^53 ns). */
+ 	#realBase = 0n;
+@@ -577,7 +621,9 @@ class Program {
+ 	/** This thread sees kwwasi's EV_SIGNAL in CH_SIGNAL (the shared path, the program's own thread); else #sigtake() asks. */
+ 	#sigHint = false;
+ 
+-	constructor(port: WasiProgramPort, args: Uint8Array[], env: Uint8Array[], preopens: Map<number, Uint8Array>, channel?: SharedArrayBuffer) {
++	constructor(port: WasiProgramPort, args: Uint8Array[], env: Uint8Array[], preopens: Map<number, Uint8Array>, channel?: SharedArrayBuffer, ring?: RingShare) {
++		this.#share = ring;
++		this.#sharePlace = ring && new Int32Array(ring.place, 0, 1);
+ 		this.#port = port;
+ 		this.#args = args;
+ 		this.#env = env;
+@@ -587,6 +633,11 @@ class Program {
+ 		this.#wait = channel && new BigInt64Array(channel, 0, CH_DATA / 8);
+ 	}
+ 
++	#direct: DirectCalls | undefined;
++	directTo(direct: DirectCalls): this {
++		this.#direct = direct;
++		return this;
++	}
+ 	/** The channel's control words as BigInt64 (CH_WAITED, CH_WAITING), or undefined without a channel. */
+ 	#wait: BigInt64Array | undefined;
+ 	/** This thread begins to wait (CH_WAITING). */
+@@ -685,6 +736,7 @@ class Program {
+ 			const err = new DataView(body.buffer, body.byteOffset, body.byteLength).getInt32(0, true);
+ 			return { err: err ? wasiErrno(err) : 0, linux: err, data: body.subarray(4) };
+ 		};
++		if (this.#direct) return toReply(this.#direct.upcall(req.frame(op, tail ? tail.reduce((n, t) => n + t.length, 0) : 0), tail ?? []));
+ 		const ch = this.#ch, ctl = this.#ctl;
+ 		if (!ch || !ctl) {
+ 			if (tail) for (const t of tail) req.bytes(t);
+@@ -698,7 +750,7 @@ class Program {
+ 		const more = tail ? tail.reduce((n, t) => n + t.length, 0) : 0;
+ 		const head = req.frame(op, more);
+ 		if (!channelRoom(ch, head.length + more)) return { err: E.NAMETOOLONG, linux: EBIG, data: new Uint8Array() };
+-		const area = new Uint8Array(ch, CH_DATA, head.length + more);
++		let area = new Uint8Array(ch, CH_DATA, head.length + more);
+ 		area.set(head);
+ 		if (tail) {
+ 			let at = head.length;
+@@ -707,6 +759,15 @@ class Program {
+ 				at += t.length;
+ 			}
+ 		}
++		if (this.#sharePlace && Atomics.load(this.#sharePlace, 0)) this.#ringOpen();
++		if (this.#ring && area.length <= RING_DATA && !(op === R_SYSCALL && head[8] === SYS_EXECVE)) {
++			const body = this.#ringCall(this.#ring, ch, area);
++			if (body) return toReply(body);
++			if (body === null) {
++				new Uint32Array(ch, CH_DATA, 1)[0] = H_LATE;
++				area = new Uint8Array(ch, CH_DATA, 8);
++			}
++		}
+ 		Atomics.store(ctl, CH_LEN, area.length);
+ 		const seq = ++this.#seq | 0;
+ 		Atomics.store(ctl, CH_REQ, seq);
+@@ -720,7 +781,50 @@ class Program {
+ 			for (let rep; (rep = Atomics.load(ctl, CH_REP)) !== seq;) Atomics.wait(ctl, CH_REP, rep);
+ 			this.#waitEnd();
+ 		}
+-		return toReply(new Uint8Array(ch, CH_DATA, Atomics.load(ctl, CH_LEN)));
++		const len = Atomics.load(ctl, CH_LEN);
++		if (!len) throw new ProcExit(0); // no more kwwasi, so nobody sees the code (Link.dismiss())
++		return toReply(new Uint8Array(ch, CH_DATA, len));
++	}
++	#ringOpen(): void {
++		const { memory, table, place } = this.#share!;
++		this.#share = this.#sharePlace = undefined;
++		const n = new Int32Array(place, 0, 1)[0]!;
++		this.#ring = new ShmPinned(memory, table, JSON.parse(new TextDecoder().decode(new Uint8Array(place, 4, n).slice())) as ShmPlace);
++	}
++	/**
++	 * The request in `area` (the channel's) through the ring: its reply, there;
++	 * undefined when kwwasi does not watch the ring, so the request is still to
++	 * be sent; null when the reply comes over the connection (H_LATE). The
++	 * pages are held only while they are touched: kwwasi can end at any time.
++	 */
++	#ringCall(ring: ShmPinned, ch: SharedArrayBuffer, area: Uint8Array): Uint8Array | null | undefined {
++		const w = ring.words, req = ring.start >> 2, rep = req + 1;
++		if (Atomics.load(w, req) !== REQ_WATCHED) return undefined;
++		let posted = false;
++		const live = ring.hold(() => {
++			ring.write(RING_HEAD, area);
++			w[req + 2] = area.length;
++			Atomics.store(w, rep, REP_WATCHED);
++			posted = Atomics.compareExchange(w, req, REQ_WATCHED, REQ_POSTED) === REQ_WATCHED;
++		});
++		if (!live) this.#ring = undefined;
++		if (!posted) return undefined;
++		for (let i = 0, end = 0; Atomics.load(w, rep) === REP_WATCHED; i++) {
++			// The clock costs more than a look at the word.
++			if (!(i & 15)) {
++				const t = performance.now();
++				if (!end) end = t + SPIN_MS;
++				else if (t > end) break;
++			}
++			pause?.();
++		}
++		let body: Uint8Array | null = null;
++		if (!ring.hold(() => {
++			if (Atomics.compareExchange(w, rep, REP_WATCHED, REP_ASLEEP) !== REP_READY) return;
++			body = new Uint8Array(ch, CH_DATA, w[req + 3]!);
++			ring.read(RING_HEAD, body);
++		})) this.#ring = undefined;
++		return body;
+ 	}
+ 	/** Sleep `ms` (poll_oneoff with only clocks). */
+ 	#sleep(ms: number): Maybe<void> {
+@@ -1070,7 +1174,7 @@ class Program {
+ 			// (buf, len, u32 *size): the cwd and its NUL, or RANGE and the size it needs
+ 			start_cwd: (buf: number, len: number, size: number) => {
+ 				buf >>>= 0, len >>>= 0, size >>>= 0;
+-				const { cwd } = this.#posix!, need = cwd.length + 1, fits = len >= need;
++				const cwd = this.#posix?.cwd ?? this.#directCwd(), need = cwd.length + 1, fits = len >= need;
+ 				if (!this.#inside(size, 4) || (fits && !this.#inside(buf, need))) return E.FAULT;
+ 				u32(size, need);
+ 				if (!fits) return E.RANGE;
+@@ -1134,11 +1238,19 @@ class Program {
+ 		};
+ 	}
+ 
++	/** The cwd of a program that the kernel serves: nothing told it at the start. */
++	#directCwd(): Uint8Array {
++		const r = this.#sys(SYS_getcwd, [[OUT, 4096], 4096]) as Reply;
++		return r.err ? new Uint8Array() : r.data.slice(12, 11 + this.#u32(r));
++	}
++
+ 	#syscall(nr: number, n: number, args: number): Maybe<bigint> {
+ 		// Functions of their own: their msghdr has pointers, and R_SYSCALL's arguments for them are not Linux's.
+ 		if (nr === SYS_sendmsg || nr === SYS_recvmsg) return BigInt(-ENOSYS);
+ 		if (n > 6) return BigInt(-EINVAL);
+ 		if (!this.#inside(args, n * 16)) return BigInt(-EFAULT);
++		// kwwasi replaces itself, and gives a descriptor back that it had put aside for 3.
++		if (this.#direct && nr !== SYS_EXECVE && !(nr === SYS_close && this.#dv.getInt32(args + 8, true) === 3)) return this.#direct.syscall(nr, n, args);
+ 		const u8 = this.#u8, dv = this.#dv;
+ 		const req = new Enc(8 + n * 16).u32(nr).u32(n), data: Uint8Array[] = [], outs: Array<[number, number]> = [], imm: number[] = [];
+ 		let total = 0;
+@@ -1320,6 +1432,10 @@ class Program {
+ 	 */
+ 	#sigtake(mask: bigint, out: number): Maybe<number> {
+ 		if (!this.#inside(out, 8)) return E.FAULT;
++		if (this.#direct && !this.#direct.signals()) {
++			this.#dv.setBigUint64(out, 0n, true);
++			return E.SUCCESS;
++		}
+ 		if (this.#sigHint && !Atomics.exchange(this.#ctl!, CH_SIGNAL, 0)) {
+ 			this.#dv.setBigUint64(out, 0n, true);
+ 			return E.SUCCESS;
+@@ -1538,7 +1654,7 @@ class Program {
+ 			if (ours) {
+ 				const f = own(host[imp.module]!, imp.name);
+ 				if (imp.name === "sigfd") this.#sigHint = false;
+-				if (f) ns[imp.name] = this.#ch || imp.name.startsWith("start_") ? f : new WebAssembly.Suspending(f as (...a: any[]) => Promise<number>);
++				if (f) ns[imp.name] = this.#ch || this.#direct || imp.name.startsWith("start_") ? f : new WebAssembly.Suspending(f as (...a: any[]) => Promise<number>);
+ 				continue;
+ 			}
+ 			const r = own(imp.module === "wasi_unstable" ? remote0 : remote, imp.name);
+diff --git a/js/core/worker-host.ts b/js/core/worker-host.ts
+index aa1cb05..ada8c2b 100644
+--- a/js/core/worker-host.ts
++++ b/js/core/worker-host.ts
+@@ -581,6 +581,7 @@ export class WorkerKernel implements KernelHandle {
+ 					read: (id, offset, length, out) => ip.read(id, offset, length, out),
+ 					write: (id, offset, data) => ip.write(id, offset, data),
+ 					views: (id, offset, length) => ip.views(id, offset, length),
++					share: (id) => ip.share(id),
+ 				};
+ 			}
+ 			break;

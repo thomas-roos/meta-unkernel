@@ -156,7 +156,8 @@ options, keeping the disk, and **Reset** does so from an empty disk.
 
 URL parameters preset the form: `?cpus=N`, `?persist=0`, `?reset=1`,
 `?display=WxH|window|0`, `?gpu=0`, `?wisp=<url>` (`?net=0` for none);
-`?boot=1` boots at once.
+`?boot=1` boots at once. `?wasmcalls=0` lets the helper `kwwasi` do the system
+calls of WebAssembly programs, instead of the kernel.
 
 #### Network
 

@@ -255,6 +255,9 @@ async function boot() {
     distro: published ? { kind: "http", url, ignoreValidator: true } : image,
     disks: [data],
     shm: true, // system calls of wasm programs through shared memory
+    // The kernel does the system calls of wasm programs itself, and looks 20 us for the next one before it sleeps.
+    // ?wasmcalls=0: through the helper kwwasi, as before.
+    wasmPrograms: params.get("wasmcalls") === "0" ? false : { spinUs: 20 },
     cpus,
     ...(cpus > 1 ? { worker: true } : {}),
     ...(net ? { net } : {}),
