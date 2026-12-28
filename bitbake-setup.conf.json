@@ -60,6 +60,18 @@
                 "rev": "9a8b3c2dcb9ea1924125f5501dc74f5a9c9052f0"
             },
             "path": "meta-doom"
+        },
+        "meta-flutter": {
+            "git-remote": {
+                "remotes": {
+                    "origin": {
+                        "uri": "https://github.com/meta-flutter/meta-flutter.git"
+                    }
+                },
+                "branch": "master",
+                "rev": "384efe6f33715bf111397590a7f4275265d33ca5"
+            },
+            "path": "meta-flutter"
         }
     },
     "bitbake-setup": {
@@ -118,6 +130,29 @@
                         ]
                     }
                 }
+            },
+            {
+                "name": "flutter-demo",
+                "description": "As unkernel, plus Weston and the Flutter gallery (meta-flutter), in GL on the page's WebGL2 through virtio-gpu. Builds the Flutter engine",
+                "bb-layers": [
+                    "openembedded-core/meta",
+                    "meta-yocto/meta-yocto-bsp",
+                    "meta-yocto/meta-poky",
+                    "meta-openembedded/meta-oe",
+                    "meta-openembedded/meta-python",
+                    "meta-flutter/meta-flutter"
+                ],
+                "bb-layers-file-relative": [
+                    "."
+                ],
+                "oe-fragments": [
+                    "oe-core/yocto/sstate-mirror-cdn",
+                    "oe-core/yocto/root-login-with-empty-password",
+                    "distro/poky-altcfg",
+                    "machine/unkernel",
+                    "unkernel/weston",
+                    "unkernel/flutter"
+                ]
             },
             {
                 "name": "wasm",

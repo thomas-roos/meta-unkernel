@@ -285,6 +285,25 @@ Speed, the same image with busybox for aarch64 (musl too) and for wasm
 So computing is faster, and what makes many system calls or processes is
 slower: each system call is a round trip between the guest and the host.
 
+## Weston and Flutter
+
+The configuration `flutter-demo` (fragments `unkernel/weston` and
+`unkernel/flutter`, layer meta-flutter) adds the Weston compositor and Flutter's
+gallery app, for aarch64. Both draw in GL on the page's WebGL2. The first build
+compiles the Flutter engine; the image is 94 MB (erofs).
+
+Weston starts at boot. In the page's terminal:
+
+```sh
+weston-simple-egl   # 60 frames per second at 1280x720, the display's limit
+flutter-gallery
+```
+
+`unkernel/weston` works without the other. It needs the page's GL option: the
+CLI has no GL. `weston-unkernel` adapts Weston's services to a kernel without
+virtual terminals; without its `SEATD_VTBOUND=0` for seatd, Weston ends with
+"no drm device found".
+
 ## Tiny
 
 `DISTRO = "unkernel-tiny"` boots to a shell from about 1.3 MB of compressed
