@@ -37,19 +37,20 @@ index 45d2a0c..ddb0536 100755
  dev() {
  	g=$1 m=$2
 diff --git a/guest/src/kwwasi.c b/guest/src/kwwasi.c
-index 38f5c18..e4da6d4 100644
+index 38f5c18..ba4051f 100644
 --- a/guest/src/kwwasi.c
 +++ b/guest/src/kwwasi.c
-@@ -12,7 +12,7 @@
+@@ -12,7 +12,8 @@
   * for an executable .wasm file. PATH is the file name exec was given (for
   * a program found through $PATH, the shell's full path; a symlink's own
   * name, not its target). The program's argv[0] is ARGV0, except that an
 - * ARGV0 without a slash (found through $PATH) becomes PATH, so a program
-+ * ARGV0 that is PATH's last part (found through $PATH) becomes PATH, so a program
++ * ARGV0 that is PATH's last part (found through $PATH) becomes PATH if the program
++ * has only WASI (for_linux()), so a program
   * that finds its files from argv[0] (CPython's stdlib) works from $PATH,
   * and a multicall program still sees the name it was called by. The host
   * side is js/core/wasi-exec.ts. This process stays the program as far as
-@@ -117,11 +117,14 @@
+@@ -117,11 +118,14 @@
   *   and how much the kernel reads or writes there: a call nobody described
   *   could write past its buffer into this process's heap, and the program
   *   would hang or fail later, somewhere else. Not on the list: what would
@@ -67,7 +68,7 @@ index 38f5c18..e4da6d4 100644
   * - An argument is a number, or a buffer that the kernel reads (in),
   *   writes (out) or both. NULL is the number 0, or with a length, a NULL
   *   buffer of that size, which the call gets as Linux's would (EFAULT, or
-@@ -292,9 +295,11 @@
+@@ -292,9 +296,11 @@
  #include <dirent.h>
  #include <errno.h>
  #include <fcntl.h>
@@ -79,7 +80,7 @@ index 38f5c18..e4da6d4 100644
  #include <semaphore.h>
  #include <signal.h>
  #include <spawn.h>
-@@ -304,9 +309,11 @@
+@@ -304,9 +310,11 @@
  #include <stdio.h>
  #include <stdlib.h>
  #include <string.h>
@@ -91,7 +92,7 @@ index 38f5c18..e4da6d4 100644
  #include <sys/ioctl.h>
  #include <sys/mman.h>
  #include <sys/socket.h>
-@@ -322,7 +329,7 @@
+@@ -322,7 +330,7 @@
  #include "kwconnect.h"
  
  #define KWWASI_PORT 1021
@@ -100,7 +101,7 @@ index 38f5c18..e4da6d4 100644
  #define MAX_FRAME (64u << 20)
  #define CHUNK (256u << 10)
  #define SETTLE_NS 2000000000ull
-@@ -353,6 +360,7 @@ enum {
+@@ -353,6 +361,7 @@ enum {
  	OP_THREAD = 7,
  	OP_EXTEND = 8,
  	EV_SIGNAL = 9,
@@ -108,7 +109,7 @@ index 38f5c18..e4da6d4 100644
  	R_READ = 16,      /* u32 fd, u32 len -> bytes */
  	R_PREAD = 17,     /* u32 fd, u32 len, u64 off -> bytes */
  	R_WRITE = 18,     /* u32 fd, bytes -> u32 n */
-@@ -432,6 +440,8 @@ static _Atomic int threaded, sig_on;
+@@ -432,6 +441,8 @@ static _Atomic int threaded, sig_on;
  static _Atomic uint64_t sig_caught, sig_pending;
  /* Those of sig_pending that have ended no call yet: the next that would wait is EINTR (wait_fds()). */
  static _Atomic uint64_t sig_new;
@@ -117,7 +118,7 @@ index 38f5c18..e4da6d4 100644
  /* An eventfd that on_signal() writes: a poll() that includes it misses no signal. */
  static int sig_ev = -1;
  /* The eventfd behind R_SIGFD's descriptors, once there is one: readable while sig_pending is not 0. */
-@@ -636,6 +646,9 @@ static __thread int host_spoke;
+@@ -636,6 +647,9 @@ static __thread int host_spoke;
  
  static void send_all(const void *p, size_t n);
  
@@ -127,7 +128,7 @@ index 38f5c18..e4da6d4 100644
  /* A signal the program catches, or a child's end (extend()): note it, and wake whichever poll() waits. */
  static void on_signal(int sig)
  {
-@@ -645,6 +658,11 @@ static void on_signal(int sig)
+@@ -645,6 +659,11 @@ static void on_signal(int sig)
  	if (sig_caught & bit) {
  		sig_pending |= bit;
  		sig_new |= bit;
@@ -139,7 +140,7 @@ index 38f5c18..e4da6d4 100644
  		if (sig_fd >= 0)
  			(void)!write(sig_fd, &one, sizeof(one));
  	}
-@@ -676,6 +694,7 @@ static void announce(void)
+@@ -676,6 +695,7 @@ static void announce(void)
  	uint64_t n;
  
  	(void)!read(sig_ev, &n, sizeof(n));
@@ -147,7 +148,7 @@ index 38f5c18..e4da6d4 100644
  	if (sig_pending)
  		send_all((uint32_t[2]){ EV_SIGNAL, 0 }, HDR);
  }
-@@ -1176,6 +1195,8 @@ static int resolve(int dirfd, const char *path, int creating)
+@@ -1176,6 +1196,8 @@ static int resolve(int dirfd, const char *path, int creating)
  }
  
  static int spawn_thread(uint32_t arg, int *tid);
@@ -156,7 +157,7 @@ index 38f5c18..e4da6d4 100644
  static int high(int fd, int at);
  
  /*
-@@ -1246,9 +1267,18 @@ static const struct syscall_rule {
+@@ -1246,17 +1268,43 @@ static const struct syscall_rule {
  	{ SYS_getrusage, 2, 0, ANY, { I, OUT(144) } },
  	{ SYS_prlimit64, 4, 0, ANY, { I, I, NUL, OUT(16) } }, /* reads only: this process needs its own limits */
  	{ SYS_times, 1, 0, ANY, { OUT(32) } },
@@ -175,7 +176,15 @@ index 38f5c18..e4da6d4 100644
  	/* Others. */
  	{ SYS_kill, 2, 0, ANY, { I, I } },
  	{ SYS_wait4, 4, 0, ANY, { I, OUT(4), I, OUT(144) } },
-@@ -1257,6 +1287,16 @@ static const struct syscall_rule {
++	{ SYS_timer_create, 3, 0, ANY, { I, IN(64), OUT(4) } },
++	{ SYS_timer_settime, 4, 0, ANY, { I, I, IN(32), OUT(32) } },
++	{ SYS_timer_gettime, 2, 0, ANY, { I, OUT(32) } },
++	{ SYS_timer_getoverrun, 1, 0, ANY, { I } },
++	{ SYS_timer_delete, 1, 0, ANY, { I } },
++	{ SYS_getitimer, 2, 0, ANY, { I, OUT(32) } },
++	{ SYS_setitimer, 3, 0, ANY, { I, IN(32), OUT(32) } },
+ 	{ SYS_pidfd_open, 2, 0, ANY, { I, I } },
+ 	{ SYS_pidfd_send_signal, 4, 0, ANY, { F, I, NUL, I } },
  	/* The system. */
  	{ SYS_uname, 1, 0, ANY, { OUT(390) } },
  	{ SYS_sysinfo, 1, 0, ANY, { OUT(112) } },
@@ -192,7 +201,7 @@ index 38f5c18..e4da6d4 100644
  	{ SYS_sched_getaffinity, 3, 1, ANY, { I, I, OUTN(1, 1) } },
  	/* Descriptors. */
  	{ SYS_close, 1, 0, ANY, { F } },
-@@ -1298,11 +1338,36 @@ static const struct syscall_rule {
+@@ -1298,11 +1346,36 @@ static const struct syscall_rule {
  	{ SYS_ioctl, 3, 0, TIOCGPGRP, { F, I, OUT(4) } },
  	{ SYS_ioctl, 3, 0, TIOCSPGRP, { F, I, IN(4) } },
  	{ SYS_ioctl, 3, 0, TIOCSCTTY, { F, I, I } },
@@ -229,7 +238,7 @@ index 38f5c18..e4da6d4 100644
  	/* Files, where WASI has no call or says less (st_mode, modes, a FIFO, the cwd). */
  	{ SYS_openat, 4, 0, ANY, { F, S, I, I } },
  	{ SYS_fstat, 2, 0, ANY, { F, OUT(128) } },
-@@ -1317,6 +1382,22 @@ static const struct syscall_rule {
+@@ -1317,6 +1390,22 @@ static const struct syscall_rule {
  	{ SYS_fchown, 3, 0, ANY, { F, I, I } },
  	{ SYS_fchownat, 5, 0, ANY, { F, S, I, I, I } },
  	{ SYS_mknodat, 4, 0, ANY, { F, S, I, I } },
@@ -252,7 +261,7 @@ index 38f5c18..e4da6d4 100644
  	{ SYS_inotify_init1, 1, 0, ANY, { I } },
  	{ SYS_inotify_add_watch, 3, 0, ANY, { F, S, I } },
  	{ SYS_inotify_rm_watch, 2, 0, ANY, { F, I } },
-@@ -1466,6 +1547,37 @@ static long do_connect(int fd, const void *addr, socklen_t n)
+@@ -1466,6 +1555,37 @@ static long do_connect(int fd, const void *addr, socklen_t n)
  	return -err;
  }
  
@@ -290,7 +299,7 @@ index 38f5c18..e4da6d4 100644
  /*
   * wait4() that waits in wait_fds(): a child's end writes sig_ev (SIGCHLD),
   * which the program's own thread watches; others look again every 20 ms.
-@@ -1788,6 +1900,32 @@ static int do_syscall(struct req *r, struct buf *out)
+@@ -1788,6 +1908,32 @@ static int do_syscall(struct req *r, struct buf *out)
  		free(pf);
  		break;
  	}
@@ -323,7 +332,7 @@ index 38f5c18..e4da6d4 100644
  	case SYS_epoll_pwait:
  		ret = do_epoll_pwait(fd, p[1], (int)v[2], (int)v[3]);
  		break;
-@@ -1865,6 +2003,13 @@ static int do_syscall(struct req *r, struct buf *out)
+@@ -1865,6 +2011,13 @@ static int do_syscall(struct req *r, struct buf *out)
  	default:
  		ret = raw(syscall(nr, v[0], v[1], v[2], v[3], v[4], v[5]));
  	}
@@ -337,7 +346,7 @@ index 38f5c18..e4da6d4 100644
  	if (nr == SYS_close || nr == SYS_dup3)
  		forget_kind((int)v[nr == SYS_dup3]);
  	if (ret < 0)
-@@ -2062,7 +2207,9 @@ static int do_sigaction(uint32_t sig, uint32_t how)
+@@ -2062,7 +2215,9 @@ static int do_sigaction(uint32_t sig, uint32_t how)
  	if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP || sig == SIGSYS)
  		return EINVAL;
  	bit = 1ull << (sig - 1);
@@ -348,7 +357,7 @@ index 38f5c18..e4da6d4 100644
  		/* Its handler stays (wait4() needs it), so ignoring it, with children reaped by the kernel, cannot be had. */
  		if (how == 1)
  			return EINVAL;
-@@ -2073,7 +2220,7 @@ static int do_sigaction(uint32_t sig, uint32_t how)
+@@ -2073,7 +2228,7 @@ static int do_sigaction(uint32_t sig, uint32_t how)
  		sig_caught |= bit;
  		sig_on = 1;
  	}
@@ -357,7 +366,7 @@ index 38f5c18..e4da6d4 100644
  		sig_caught &= ~bit;
  		return errno;
  	}
-@@ -2093,12 +2240,18 @@ static uint64_t do_sigtake(uint64_t mask, uint64_t *left)
+@@ -2093,12 +2248,18 @@ static uint64_t do_sigtake(uint64_t mask, uint64_t *left)
  	uint64_t old;
  
  	pthread_mutex_lock(&sig_lock);
@@ -376,7 +385,7 @@ index 38f5c18..e4da6d4 100644
  	return old & mask;
  }
  
-@@ -2138,12 +2291,24 @@ static void extend(void)
+@@ -2138,12 +2299,24 @@ static void extend(void)
  
  	sig_ev = high(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), 540);
  	own[sig_ev] = 1;
@@ -402,7 +411,7 @@ index 38f5c18..e4da6d4 100644
  	/* It may have been started with SIGCHLD blocked, and do_wait4() waits for the handler. */
  	sigemptyset(&chld);
  	sigaddset(&chld, SIGCHLD);
-@@ -2590,17 +2755,6 @@ static int mod_fd = -1;
+@@ -2590,17 +2763,6 @@ static int mod_fd = -1;
  /* How many listeners tcp_listen() made, at descriptors 4, 5, ... */
  static int listeners;
  
@@ -420,7 +429,7 @@ index 38f5c18..e4da6d4 100644
  /* The kernel's include/uapi/linux/kwprog.h. */
  struct kwprog_load {
  	int32_t fd;
-@@ -2609,13 +2763,18 @@ struct kwprog_load {
+@@ -2609,13 +2771,18 @@ struct kwprog_load {
  	uint32_t window_len, id;
  };
  struct kwprog_args {
@@ -441,7 +450,7 @@ index 38f5c18..e4da6d4 100644
  #define KWPROG_IOC_LOAD _IOWR(0xBC, 0x00, struct kwprog_load)
  #define KWPROG_IOC_RUN _IOWR(0xBC, 0x01, struct kwprog_run)
  /* The kernel's default window, which the strings may take a quarter of. */
-@@ -2628,6 +2787,31 @@ struct kwprog_run {
+@@ -2628,6 +2795,31 @@ struct kwprog_run {
   * worker is gone, or the host lost it otherwise. ENOENT: restored before the
   * program did anything, so once more.
   */
@@ -473,7 +482,7 @@ index 38f5c18..e4da6d4 100644
  static void direct(char **argv, char **env)
  {
  	static int restored;
-@@ -2663,14 +2847,18 @@ static void direct(char **argv, char **env)
+@@ -2663,14 +2855,18 @@ static void direct(char **argv, char **env)
  		to = stpcpy(to, *v) + 1;
  	for (char **v = env; v && *v; v++)
  		to = stpcpy(to, *v) + 1;
@@ -495,7 +504,7 @@ index 38f5c18..e4da6d4 100644
  	munmap(a, load.window_len);
  	if (e == ENOENT && restored++ < 8) {
  		close(dev);
-@@ -2687,6 +2875,7 @@ out:
+@@ -2687,6 +2883,7 @@ out:
  /* Descriptor 3, the program's "/", and how its paths are resolved (the top, resolve()). */
  static void preopen(void)
  {
@@ -503,7 +512,7 @@ index 38f5c18..e4da6d4 100644
  	const char *mode = getenv("KWWASI_CWD");
  	struct stat c, r;
  	char cwd[4096];
-@@ -2714,6 +2903,11 @@ static void preopen(void)
+@@ -2714,6 +2911,11 @@ static void preopen(void)
  	if (dup3(fd, 3, O_CLOEXEC) < 0)
  		die("dup3");
  	close(fd);
@@ -515,7 +524,7 @@ index 38f5c18..e4da6d4 100644
  }
  
  /* A listening TCP socket for "ADDR:PORT" (KWWASI_TCPLISTEN, the top); -1 with errno (EINVAL: not ADDR:PORT). */
-@@ -2843,16 +3037,119 @@ static void module_asked(const uint8_t *payload, uint32_t len)
+@@ -2843,16 +3045,119 @@ static void module_asked(const uint8_t *payload, uint32_t len)
  	mod_fd = -1;
  }
  
@@ -637,7 +646,7 @@ index 38f5c18..e4da6d4 100644
  
  		if (h[0] == OP_EXIT)
  			host_exit(payload, h[1]);
-@@ -2864,6 +3161,10 @@ static _Noreturn void serve_requests(void)
+@@ -2864,6 +3169,10 @@ static _Noreturn void serve_requests(void)
  			extend();
  			continue;
  		}
@@ -648,7 +657,7 @@ index 38f5c18..e4da6d4 100644
  		r = (struct req){ payload, payload + h[1], 0 };
  		bframe(&out);
  		bu32(&out, 0);
-@@ -2871,8 +3172,14 @@ static _Noreturn void serve_requests(void)
+@@ -2871,8 +3180,14 @@ static _Noreturn void serve_requests(void)
  		if (e)
  			out.len = HDR + 4; /* the errno alone */
  		memcpy(out.p + HDR, &e, 4);
@@ -664,7 +673,27 @@ index 38f5c18..e4da6d4 100644
  		host_spoke = 0;
  		btrim(&out);
  	}
-@@ -2964,7 +3271,7 @@ int main(int argc, char **argv)
+@@ -2952,6 +3267,19 @@ static int spawn_thread(uint32_t arg, int *tid)
+ 	return e;
+ }
+ 
++/*
++ * Does the program make this kernel's system calls? Then it is one of a Linux
++ * user space, which has $PATH itself, and gets the name that its caller gave.
++ * The imports are at the start of a module, after its types.
++ */
++static int for_linux(void)
++{
++	static char head[32 << 10];
++	ssize_t n = pread(mod_fd, head, sizeof(head), 0);
++
++	return n > 0 && memmem(head, n, "unkernel_linux_v0", 17);
++}
++
+ int main(int argc, char **argv)
+ {
+ 	int fd;
+@@ -2964,7 +3292,7 @@ int main(int argc, char **argv)
  	char cwd[4096];
  
  	if (argc < 3) {
@@ -673,7 +702,7 @@ index 38f5c18..e4da6d4 100644
  		return 2;
  	}
  	run = getenv("KWWASI_RUN");
-@@ -2974,7 +3281,11 @@ int main(int argc, char **argv)
+@@ -2974,7 +3302,11 @@ int main(int argc, char **argv)
  		fprintf(stderr, "kwwasi: KWWASI_RUN=%s: not direct, direct-only or vsock\n", run);
  		exit(126);
  	}
@@ -686,13 +715,13 @@ index 38f5c18..e4da6d4 100644
  	if (fd < 0 || fstat(fd, &st) < 0)
  		die(argv[1]);
  	mod_fd = high(fd, 530);
-@@ -2984,7 +3295,8 @@ int main(int argc, char **argv)
+@@ -2984,7 +3316,8 @@ int main(int argc, char **argv)
  
  	tcp_listen();
  	preopen();
 -	if (!strchr(argv[2], '/'))
 +	/* Only a name that $PATH found: a caller's own ("-sh", "sh" for busybox) says what the program is to be. */
-+	if (strrchr(argv[1], '/') && !strcmp(strrchr(argv[1], '/') + 1, argv[2]))
++	if (!for_linux() && strrchr(argv[1], '/') && !strcmp(strrchr(argv[1], '/') + 1, argv[2]))
  		argv[2] = argv[1];
  	if (strcmp(run, "vsock")) {
  		direct(argv + 2, environ);
