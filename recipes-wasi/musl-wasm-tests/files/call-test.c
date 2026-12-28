@@ -1,18 +1,31 @@
 // SPDX-License-Identifier: MIT
 // System calls that wait, and signals that come before, in and between them.
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/fiemap.h>
+#include <linux/fs.h>
 #include <poll.h>
 #include <setjmp.h>
+#include <pthread.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/file.h>
+#include <sys/personality.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/prctl.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
+#include <termios.h>
 #include <unistd.h>
 
 static volatile int handled;
@@ -125,6 +138,27 @@ static void between(void)
 	close(fd[1]);
 }
 
+/* First of all, before malloc() has done the same: brk() must not grow over a page of mmap()'s. */
+static void memory(void)
+{
+	char *end = (char *)syscall(SYS_brk, syscall(SYS_brk, 0) + 8192), *page, seven[4096];
+
+	page = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	memset(page, 7, 4096);
+	memset(seven, 7, 4096);
+	if ((char *)syscall(SYS_brk, end + 8192) == end + 8192) memset(end, 0, 8192);
+	check("brk() leaves a mapped page alone", !memcmp(page, seven, 4096));
+}
+/* gawk compiles an expression, which uses setjmp(), in what qsort() calls. The name is like the C library's getc(). */
+static int getcmp(const void *a, const void *b)
+{
+	jmp_buf env;
+	volatile int n = *(int *)a - *(int *)b;
+
+	if (!setjmp(env)) longjmp(env, 1);
+	return n;
+}
+
 static void files(void)
 {
 	int zero = open("/dev/zero", O_RDONLY), fd[2];
@@ -158,6 +192,75 @@ static void files(void)
 	check("send() and recv()", send(fd[0], "hello", 5, 0) == 5 && recv(fd[1], big, 64, 0) == 5 && !memcmp(big, "hello", 5));
 	write(fd[0], "abc", 3);
 	check("recvmsg()", recvmsg(fd[1], &m, 0) == 3 && !memcmp(big, "abc", 3));
+	int v[9] = { 5, 3, 8, 1, 9, 2, 7, 4, 6 }, sorted = 1;
+	qsort(v, 9, sizeof(*v), getcmp);
+	for (int i = 0; i < 9; i++) sorted &= v[i] == i + 1;
+	check("setjmp() in what qsort() calls", sorted);
+	struct itimerval timer = { .it_value.tv_sec = 100 };
+	setitimer(ITIMER_REAL, &timer, 0);
+	check("getitimer()", !getitimer(ITIMER_REAL, &timer) && timer.it_value.tv_sec >= 98 && timer.it_value.tv_sec <= 100);
+	alarm(0);
+	int lock[2] = { open("/tmp/call-test.lock", O_CREAT | O_RDWR, 0600), open("/tmp/call-test.lock", O_RDWR) };
+	sigaction(SIGALRM, &(struct sigaction){ .sa_handler = handler }, 0);
+	flock(lock[0], LOCK_EX);
+	alarm(1);
+	check("alarm() ends a wait for a lock", flock(lock[1], LOCK_EX) == -1 && errno == EINTR);
+	unlink("/tmp/call-test.lock");
+	struct rlimit lim = { 4096, 8192 }, is;
+	pid = fork();
+	if (!pid) _exit(setrlimit(RLIMIT_FSIZE, &lim) || getrlimit(RLIMIT_FSIZE, &is) || is.rlim_cur != 4096 || is.rlim_max != 8192);
+	check("setrlimit() of a file's size", !end_of(pid));
+	pthread_attr_t attr;
+	void *low;
+	size_t size;
+	pthread_getattr_np(pthread_self(), &attr);
+	pthread_attr_getstack(&attr, &low, &size);
+	check("pthread_getattr_np() knows the stack", (char *)&attr > (char *)low && (char *)&attr < (char *)low + size && size >= 1 << 20);
+	struct rlimit stack;
+	getrlimit(RLIMIT_STACK, &stack);
+	check("getrlimit() says about the same", stack.rlim_cur < size && stack.rlim_cur > size / 2);
+	struct sigevent event = { .sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGUSR1, .sigev_value.sival_int = 42 };
+	struct itimerspec soon = { .it_value.tv_nsec = 50000000 }, left;
+	sigset_t usr1, before;
+	timer_t ticker;
+	sigemptyset(&usr1);
+	sigaddset(&usr1, SIGUSR1);
+	sigprocmask(SIG_BLOCK, &usr1, &before);
+	check("timer_create()", !timer_create(CLOCK_MONOTONIC, &event, &ticker) && !timer_settime(ticker, 0, &soon, 0));
+	check("timer_gettime()", !timer_gettime(ticker, &left) && left.it_value.tv_nsec <= 50000000);
+	siginfo_t from;
+	check("the timer's signal comes", sigtimedwait(&usr1, &from, &(struct timespec){ 2 }) == SIGUSR1);
+	check("... and says so", from.si_code == SI_TIMER && from.si_value.sival_int == 42);
+	check("timer_delete()", !timer_delete(ticker) && timer_delete(ticker) != 0);
+	sigprocmask(SIG_SETMASK, &before, 0);
+	check("personality()", personality(0xffffffff) >= 0);
+	int pair[2];
+	char in[3][4];
+	struct iovec oi[2] = { { "ab", 2 }, { "cde", 3 } }, ii[3] = { { in[0], 4 }, { in[1], 4 }, { in[2], 4 } };
+	struct mmsghdr om[2] = { { { .msg_iov = oi, .msg_iovlen = 1 } }, { { .msg_iov = oi + 1, .msg_iovlen = 1 } } };
+	struct mmsghdr im[3] = { { { .msg_iov = ii, .msg_iovlen = 1 } }, { { .msg_iov = ii + 1, .msg_iovlen = 1 } }, { { .msg_iov = ii + 2, .msg_iovlen = 1 } } };
+	socketpair(AF_UNIX, SOCK_DGRAM, 0, pair);
+	check("sendmmsg() sends two messages", sendmmsg(pair[0], om, 2, 0) == 2 && om[1].msg_len == 3);
+	check("recvmmsg() takes those that are there", recvmmsg(pair[1], im, 3, MSG_WAITFORONE, 0) == 2 && im[0].msg_len == 2 && im[1].msg_len == 3 && !memcmp(in[1], "cde", 3));
+	close(pair[0]);
+	close(pair[1]);
+	/* perl gives a set only the room it needs. */
+	unsigned long few[3] = { 1ul << fd[1], 0x5a5a5a5a, 0x5a5a5a5a };
+	write(fd[0], "x", 1);
+	check("select() writes only the descriptors asked for", select(fd[1] + 1, (fd_set *)few, 0, 0, 0) == 1 && few[0] == 1ul << fd[1] &&
+		few[1] == 0x5a5a5a5a && few[2] == 0x5a5a5a5a && read(fd[1], big, 1) == 1);
+	/* More than one call to the kernel carries. */
+	char *many = calloc(1, 3 << 20);
+	int st = 0;
+	pid = fork();
+	if (!pid) {
+		memset(many, 'm', 3 << 20);
+		_exit(send(fd[0], many, 3 << 20, 0) == 3 << 20 ? 0 : 1);
+	}
+	n = 0;
+	for (ssize_t r; n < 3 << 20 && (r = recv(fd[1], many + n, (3 << 20) + 1 - n, 0)) > 0; n += r);
+	check("3 MB through a socket at once", n == 3 << 20 && !memchr(many, 0, n) && waitpid(pid, &st, 0) == pid && !st);
+	free(many);
 }
 
 static sigjmp_buf back;
@@ -237,12 +340,113 @@ static void processes(void)
 	check("close() of an own high descriptor", fd >= 600 && !close(fd) && fcntl(fd, F_GETFD) == -1);
 }
 
+/* As a shell's child that takes the terminal: SIGTTOU is blocked, not ignored. */
+static int takes_terminal(void)
+{
+	int m = posix_openpt(O_RDWR | O_NOCTTY), n;
+	pid_t pid;
+
+	if (m < 0 || grantpt(m) || unlockpt(m))
+		return 0;
+	pid = fork();
+	if (!pid) {
+		sigset_t ttou;
+		int t;
+
+		setsid();
+		t = open(ptsname(m), O_RDWR);
+		pid = fork();
+		if (!pid) {
+			setpgid(0, 0);
+			sigemptyset(&ttou);
+			sigaddset(&ttou, SIGTTOU);
+			sigprocmask(SIG_BLOCK, &ttou, NULL);
+			_exit(tcsetpgrp(t, getpid()) || tcgetpgrp(t) != getpid());
+		}
+		if (waitpid(pid, &n, WUNTRACED) != pid || !WIFEXITED(n))
+			_exit(1);
+		_exit(WEXITSTATUS(n));
+	}
+	n = end_of(pid);
+	close(m);
+	return n == 0;
+}
+
+/* As bash: the outer one is put aside, an inner function uses the same buffer, and the outer one comes back. */
+static jmp_buf place;
+static __attribute__((noinline)) int inner(void)
+{
+	jmp_buf aside;
+	int n;
+
+	memcpy(&aside, &place, sizeof(aside));
+	n = setjmp(place);
+	if (!n)
+		longjmp(place, 5);
+	memcpy(&place, &aside, sizeof(aside));
+	return n;
+}
+static int copied_jmp_buf(void)
+{
+	volatile int n = 0;
+	int r = setjmp(place);
+
+	if (!r) {
+		n = inner();
+		longjmp(place, 6);
+	}
+	return r == 6 && n == 5;
+}
+
+static void more_calls(void)
+{
+	uid_t u[3] = { 9, 9, 9 };
+	siginfo_t si = { 0 };
+	char buf[8] = "", path[256] = "";
+	posix_spawnattr_t at;
+	union { struct fiemap head; struct { char head_size[sizeof(struct fiemap)]; struct fiemap_extent extent[2]; }; } map = { 0 };
+	int fd;
+	int a = memfd_create("a", MFD_CLOEXEC), b = memfd_create("b", MFD_CLOEXEC);
+	pid_t pid;
+
+	check("a blocked SIGTTOU lets a shell's child take the terminal", takes_terminal());
+	check("getresuid()", !getresuid(u, u + 1, u + 2) && u[0] == getuid() && u[1] == geteuid() && u[2] == u[1]);
+	pid = fork();
+	if (!pid)
+		_exit(7);
+	check("waitid()", !waitid(P_PID, pid, &si, WEXITED) && si.si_pid == pid && si.si_status == 7 &&
+	      si.si_code == CLD_EXITED);
+	check("setjmp() with a copied jmp_buf", copied_jmp_buf());
+	check("/proc/self/exe is this program", readlink("/proc/self/exe", path, sizeof(path) - 1) > 0 &&
+	      strstr(path, "call-test"));
+	check("posix_spawn() as make does it", !posix_spawnattr_init(&at) &&
+	      !posix_spawnattr_setflags(&at, POSIX_SPAWN_USEVFORK | POSIX_SPAWN_SETSIGMASK) &&
+	      !posix_spawn(&pid, "/bin/sh", NULL, &at, (char *[]){ "sh", "-c", "exit 4", NULL }, environ) &&
+	      WEXITSTATUS(end_of(pid)) == 4);
+	check("a handler for a fault can be set", !sigaltstack(&(stack_t){ .ss_sp = big, .ss_size = sizeof(big) }, NULL) &&
+	      signal(SIGSEGV, handler) == SIG_DFL && signal(SIGSEGV, SIG_DFL) == handler);
+	check("copy_file_range()", write(a, "hello", 5) == 5 && copy_file_range(a, &(off_t){ 1 }, b, NULL, 4, 0) == 4 &&
+	      pread(b, buf, 8, 0) == 4 && !strcmp(buf, "ello"));
+	fd = open("/proc/self/exe", O_RDONLY);
+	map.head.fm_length = ~0ULL;
+	map.head.fm_extent_count = 2;
+	/* Some file systems have no such call. */
+	check("a file's extents", fd >= 0 && (ioctl(fd, FS_IOC_FIEMAP, &map.head) ? errno == EOPNOTSUPP :
+	      map.head.fm_mapped_extents > 0 && map.extent[0].fe_length > 0));
+	close(fd);
+	check("extended attributes", !fsetxattr(a, "trusted.x", "abc", 3, 0) && fgetxattr(a, "trusted.x", NULL, 0) == 3 &&
+	      fgetxattr(a, "trusted.x", buf, 8) == 3 && !memcmp(buf, "abc", 3));
+	close(a);
+	close(b);
+}
+
 int main(void)
 {
 	void (*volatile first)(int) = handler;
 	pid_t pid;
 	int n;
 
+	memory();
 	/* The linker counts functions from 1 by itself. */
 	check("a handler is not SIG_IGN or SIG_HOLD", (uintptr_t)first > 2);
 
@@ -251,6 +455,7 @@ int main(void)
 	files();
 	handlers();
 	processes();
+	more_calls();
 	check("system()", WEXITSTATUS(system("exit 5")) == 5);
 	pid = fork();
 	if (!pid)

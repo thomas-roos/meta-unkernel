@@ -16,55 +16,58 @@ What a wasm module cannot do by itself:
   an exception. A program that uses none of them does not need the pass, and
   in others only the functions that can be below a fork() or setjmp(), as it
   makes code two to three times slower.
-- Signals: a handler runs at the end of a system call. alarm() and
-  setitimer() are deadlines of the waiting calls.
+- Signals: a handler runs at the end of a system call. Of a signal only the
+  number is known, not where it is from.
 - Threads: none, pthread_create() fails with EAGAIN.
 
 Upstream-Status: Pending [needs unkernel's import modules; to be discussed with unkernel first]
 Signed-off-by: Thomas Roos <thomas@roosesweb.de>
 ---
- arch/wasm32/atomic_arch.h            |  16 +
- arch/wasm32/bits/alltypes.h.in       |  18 +
- arch/wasm32/bits/fcntl.h             |  38 ++
- arch/wasm32/bits/fenv.h              |  22 +
- arch/wasm32/bits/float.h             |  16 +
- arch/wasm32/bits/ipcstat.h           |   1 +
- arch/wasm32/bits/msg.h               |  18 +
- arch/wasm32/bits/sem.h               |  18 +
- arch/wasm32/bits/setjmp.h            |   1 +
- arch/wasm32/bits/shm.h               |  31 ++
- arch/wasm32/bits/signal.h            | 121 +++++
- arch/wasm32/bits/syscall.h.in        | 319 ++++++++++++
- arch/wasm32/bits/user.h              |   2 +
- arch/wasm32/crt_arch.h               |   1 +
- arch/wasm32/kstat.h                  |   0
- arch/wasm32/pthread_arch.h           |   7 +
- arch/wasm32/reloc.h                  |   4 +
- arch/wasm32/syscall_arch.h           |  17 +
- configure                            |   1 +
- crt/wasm32/main3.c                   |   9 +
- src/env/wasm32/__init_tls.c          |  30 ++
- src/env/wasm32/__libc_start_main.c   |  53 ++
- src/env/wasm32/__main_argc_argv.c    |   8 +
- src/env/wasm32/__set_thread_area.c   |   7 +
- src/internal/wasm32/posix-proc.h     | 152 ++++++
- src/internal/wasm32/syscall.c        | 965 +++++++++++++++++++++++++++++++++++
- src/internal/wasm32/unkernel-linux.h | 100 ++++
- src/internal/wasm32/wasm.h           |  45 ++
- src/misc/wasm32/syscall.c            |  19 +
- src/process/wasm32/_Fork.c           |  13 +
- src/process/wasm32/posix_spawn.c     |  58 +++
- src/process/wasm32/posix_spawnp.c    |  31 ++
- src/process/wasm32/vfork.c           |   7 +
- src/setjmp/wasm32/setjmp.c           | 336 ++++++++++++
- src/setjmp/wasm32/unwind.c           |  40 ++
- src/signal/wasm32/siglongjmp.c       |   8 +
- src/signal/wasm32/sigsetjmp.c        |   1 +
- src/string/wasm32/memcpy.c           |   2 +
- src/string/wasm32/memmove.c          |   2 +
- src/string/wasm32/memset.c           |   2 +
- src/thread/wasm32/pthread_cancel.c   |  17 +
- 41 files changed, 2556 insertions(+)
+ arch/wasm32/atomic_arch.h              |   16 +
+ arch/wasm32/bits/alltypes.h.in         |   18 +
+ arch/wasm32/bits/fcntl.h               |   38 ++
+ arch/wasm32/bits/fenv.h                |   22 +
+ arch/wasm32/bits/float.h               |   16 +
+ arch/wasm32/bits/ipcstat.h             |    1 +
+ arch/wasm32/bits/msg.h                 |   18 +
+ arch/wasm32/bits/sem.h                 |   18 +
+ arch/wasm32/bits/setjmp.h              |    1 +
+ arch/wasm32/bits/shm.h                 |   31 +
+ arch/wasm32/bits/signal.h              |  121 ++++
+ arch/wasm32/bits/syscall.h.in          |  319 ++++++++++
+ arch/wasm32/bits/user.h                |    2 +
+ arch/wasm32/crt_arch.h                 |    1 +
+ arch/wasm32/kstat.h                    |    0
+ arch/wasm32/pthread_arch.h             |    7 +
+ arch/wasm32/reloc.h                    |    4 +
+ arch/wasm32/syscall_arch.h             |   17 +
+ configure                              |    1 +
+ crt/wasm32/main3.c                     |    9 +
+ src/env/wasm32/__init_tls.c            |   30 +
+ src/env/wasm32/__libc_start_main.c     |   53 ++
+ src/env/wasm32/__main_argc_argv.c      |    8 +
+ src/env/wasm32/__set_thread_area.c     |    7 +
+ src/internal/wasm32/posix-proc.h       |  152 +++++
+ src/internal/wasm32/syscall.c          | 1070 ++++++++++++++++++++++++++++++++
+ src/internal/wasm32/unkernel-linux.h   |  100 +++
+ src/internal/wasm32/wasm.h             |   45 ++
+ src/misc/wasm32/syscall.c              |   19 +
+ src/network/wasm32/recvmmsg.c          |   34 +
+ src/network/wasm32/sendmmsg.c          |   17 +
+ src/process/wasm32/_Fork.c             |   13 +
+ src/process/wasm32/posix_spawn.c       |   59 ++
+ src/process/wasm32/posix_spawnp.c      |   31 +
+ src/process/wasm32/vfork.c             |    7 +
+ src/setjmp/wasm32/setjmp.c             |  341 ++++++++++
+ src/setjmp/wasm32/unwind.c             |   40 ++
+ src/signal/wasm32/siglongjmp.c         |    8 +
+ src/signal/wasm32/sigsetjmp.c          |    1 +
+ src/string/wasm32/memcpy.c             |    2 +
+ src/string/wasm32/memmove.c            |    2 +
+ src/string/wasm32/memset.c             |    2 +
+ src/thread/wasm32/pthread_cancel.c     |   17 +
+ src/thread/wasm32/pthread_getattr_np.c |   15 +
+ 44 files changed, 2733 insertions(+)
 
 diff --git a/arch/wasm32/atomic_arch.h b/arch/wasm32/atomic_arch.h
 new file mode 100644
@@ -1130,10 +1133,10 @@ index 0000000..ad7862b
 +#endif
 diff --git a/src/internal/wasm32/syscall.c b/src/internal/wasm32/syscall.c
 new file mode 100644
-index 0000000..6b6cef0
+index 0000000..6dd0b92
 --- /dev/null
 +++ b/src/internal/wasm32/syscall.c
-@@ -0,0 +1,965 @@
+@@ -0,0 +1,1070 @@
 +/*
 + * Linux's system calls for a WebAssembly program: those that wait for data
 + * (read, write) are WASI's, the others go to the guest's kernel through
@@ -1219,6 +1222,26 @@ index 0000000..6b6cef0
 +	{ SYS_truncate64, 2, { { S }, { I } } },
 +	{ SYS_ftruncate64, 2, { { I }, { I } } },
 +	{ SYS_fallocate, 4, { { I }, { I }, { I }, { I } } },
++	{ SYS_setxattr, 5, { { S }, { S }, { INN, 3, 1 }, { I }, { I } } },
++	{ SYS_lsetxattr, 5, { { S }, { S }, { INN, 3, 1 }, { I }, { I } } },
++	{ SYS_fsetxattr, 5, { { I }, { S }, { INN, 3, 1 }, { I }, { I } } },
++	{ SYS_getxattr, 4, { { S }, { S }, { OUTN, 3, 1 }, { I } } },
++	{ SYS_lgetxattr, 4, { { S }, { S }, { OUTN, 3, 1 }, { I } } },
++	{ SYS_fgetxattr, 4, { { I }, { S }, { OUTN, 3, 1 }, { I } } },
++	{ SYS_listxattr, 3, { { S }, { OUTN, 2, 1 }, { I } } },
++	{ SYS_llistxattr, 3, { { S }, { OUTN, 2, 1 }, { I } } },
++	{ SYS_flistxattr, 3, { { I }, { OUTN, 2, 1 }, { I } } },
++	{ SYS_removexattr, 2, { { S }, { S } } },
++	{ SYS_lremovexattr, 2, { { S }, { S } } },
++	{ SYS_fremovexattr, 2, { { I }, { S } } },
++	{ SYS_copy_file_range, 6, { { I }, { INOUT, 0, 8 }, { I }, { INOUT, 0, 8 }, { I }, { I } } },
++	{ SYS_splice, 6, { { I }, { INOUT, 0, 8 }, { I }, { INOUT, 0, 8 }, { I }, { I } } },
++	{ SYS_memfd_create, 2, { { S }, { I } } },
++	{ SYS_unshare, 1, { { I } } },
++	{ SYS_setns, 2, { { I }, { I } } },
++	{ SYS_setdomainname, 2, { { INN, 1, 1 }, { I } } },
++	{ SYS_waitid, 5, { { I }, { I }, { OUT, 0, 128 }, { I }, { OUT, 0, 144 } } },
++	{ SYS_fchmodat2, 4, { { I }, { S }, { I }, { I } } },
 +	{ SYS_faccessat, 3, { { I }, { S }, { I } } },
 +	{ SYS_faccessat2, 4, { { I }, { S }, { I }, { I } } },
 +	{ SYS_chdir, 1, { { S } } },
@@ -1229,6 +1252,7 @@ index 0000000..6b6cef0
 +	{ SYS_fchownat, 5, { { I }, { S }, { I }, { I }, { I } } },
 +	{ SYS_fchown, 3, { { I }, { I }, { I } } },
 +	{ SYS_openat, 4, { { I }, { S }, { I }, { I } } },
++	{ SYS_openat2, 4, { { I }, { S }, { INN, 3, 1 }, { I } } },
 +	{ SYS_close, 1, { { I } } },
 +	{ SYS_pipe2, 2, { { OUT, 0, 8 }, { I } } },
 +	{ SYS_getdents64, 3, { { I }, { OUTN, 2, 1 }, { I } } },
@@ -1259,6 +1283,13 @@ index 0000000..6b6cef0
 +	{ SYS_sethostname, 2, { { INN, 1, 1 }, { I } } },
 +	{ SYS_umask, 1, { { I } } },
 +	{ SYS_getppid, 0 },
++	{ SYS_getresuid, 3, { { OUT, 0, 4 }, { OUT, 0, 4 }, { OUT, 0, 4 } } },
++	{ SYS_getresgid, 3, { { OUT, 0, 4 }, { OUT, 0, 4 }, { OUT, 0, 4 } } },
++	{ SYS_prctl, 5, { { I }, { I }, { I }, { I }, { I } } },
++	{ SYS_capget, 2, { { INOUT, 0, 8 }, { OUT, 0, 24 } } },
++	{ SYS_capset, 2, { { IN, 0, 8 }, { IN, 0, 24 } } },
++	{ SYS_setfsuid, 1, { { I } } },
++	{ SYS_setfsgid, 1, { { I } } },
 +	{ SYS_getuid, 0 },
 +	{ SYS_geteuid, 0 },
 +	{ SYS_getgid, 0 },
@@ -1274,7 +1305,7 @@ index 0000000..6b6cef0
 +	{ SYS_sendto, 6, { { I }, { INN, 2, 1 }, { I }, { I }, { INN, 5, 1 }, { I } } },
 +	{ SYS_setsockopt, 5, { { I }, { I }, { I }, { INN, 4, 1 }, { I } } },
 +	{ SYS_shutdown, 2, { { I }, { I } } },
-+	{ SYS_prlimit64, 4, { { I }, { I }, { I }, { OUT, 0, 16 } } },
++	{ SYS_prlimit64, 4, { { I }, { I }, { IN, 0, 16 }, { OUT, 0, 16 } } },
 +	{ SYS_swapon, 2, { { S }, { I } } },
 +	{ SYS_swapoff, 1, { { S } } },
 +	{ SYS_wait4, 4, { { I }, { OUT, 0, 4 }, { I }, { OUT, 0, 144 } } },
@@ -1282,6 +1313,16 @@ index 0000000..6b6cef0
 +	{ SYS_statfs64, 2, { { S }, { OUT, 0, 120 } } },
 +	{ SYS_fstatfs64, 2, { { I }, { OUT, 0, 120 } } },
 +	{ SYS_sysinfo, 1, { { OUT, 0, 112 } } },
++	{ SYS_getitimer, 2, { { I }, { OUT, 0, 32 } } },
++	{ SYS_setitimer, 3, { { I }, { IN, 0, 32 }, { OUT, 0, 32 } } },
++	{ SYS_timer_settime64, 4, { { I }, { I }, { IN, 0, 32 }, { OUT, 0, 32 } } },
++	{ SYS_timer_gettime64, 2, { { I }, { OUT, 0, 32 } } },
++	{ SYS_timer_getoverrun, 1, { { I } } },
++	{ SYS_timer_delete, 1, { { I } } },
++	{ SYS_timer_create, 3, { { I }, { IN, 0, 64 }, { OUT, 0, 4 } } },
++	{ SYS_ioprio_set, 3, { { I }, { I }, { I } } },
++	{ SYS_ioprio_get, 2, { { I }, { I } } },
++	{ SYS_personality, 1, { { I } } },
 +	{ SYS_times, 1, { { OUT, 0, 32 } } },
 +	{ SYS_getrusage, 2, { { I }, { OUT, 0, 144 } } },
 +	{ SYS_utimensat_time64, 4, { { I }, { S }, { IN, 0, 32 }, { I } } },
@@ -1313,6 +1354,8 @@ index 0000000..6b6cef0
 +	switch (nr) {
 +	case SYS_utimensat_time64: nr = 88; break;
 +	case SYS_clock_settime64: nr = 112; break;
++	case SYS_timer_gettime64: nr = 108; break;
++	case SYS_timer_settime64: nr = 110; break;
 +	case SYS_timerfd_settime64: nr = 86; break;
 +	case SYS_timerfd_gettime64: nr = 87; break;
 +	}
@@ -1326,7 +1369,7 @@ index 0000000..6b6cef0
 +#define UP(n) (((n) + PAGE - 1) & -PAGE)
 +static struct hole { struct hole *next; size_t size; } *holes;
 +extern unsigned char __heap_base[];
-+static size_t top, brk_at;
++static size_t top, brk_at, brk_end;
 +
 +static size_t grow(size_t n)
 +{
@@ -1398,13 +1441,17 @@ index 0000000..6b6cef0
 +}
 +static size_t do_brk(size_t to)
 +{
-+	if (!brk_at) brk_at = grow(PAGE);
-+	/* Only while nothing was mapped after it: malloc() takes mmap() then. */
-+	if (to > brk_at && brk_at + (top - brk_at) == top) {
-+		size_t end = UP(brk_at);
-+		if (end <= top && top - end <= PAGE && grow(UP(to - top))) brk_at = to;
++	if (!brk_at) {
++		brk_at = grow(PAGE);
++		brk_end = top;
 +	}
-+	return brk_at;
++	if (to <= brk_at) return brk_at;
++	if (to > brk_end) {
++		/* Only while nothing was mapped after it: malloc() takes mmap() then. */
++		if (top != brk_end || !grow(UP(to - brk_end))) return brk_at;
++		brk_end = top;
++	}
++	return brk_at = to;
 +}
 +
 +/*
@@ -1425,6 +1472,8 @@ index 0000000..6b6cef0
 +	/* Not to be ignored there, and its default does as much. */
 +	if (sig == SIGCHLD && how == PP_SIG_IGN) how = PP_SIG_DFL;
 +	e = pp_sigaction(sig, how);
++	/* A fault ends a wasm program: the handler is kept, but never runs. */
++	if (e && (sig == SIGSEGV || sig == SIGBUS || sig == SIGFPE || sig == SIGILL || sig == SIGTRAP)) return 0;
 +	if (e) return -__wasm_errno(e);
 +	if (how == PP_SIG_CATCH) caught |= BIT(sig);
 +	else caught &= ~BIT(sig);
@@ -1468,6 +1517,21 @@ index 0000000..6b6cef0
 +
 +int __wasm_handlers;
 +
++/* shortcut: only the number of a signal is known, not where it is from, until the kernel hands over its siginfo. A signal that
++ * timer_create() was given counts as the timer's: util-linux' and others' handlers look for that. */
++static uint64_t timed;
++static union sigval timer_value[_NSIG];
++static siginfo_t info_of(int sig)
++{
++	siginfo_t si = { .si_signo = sig };
++
++	if (timed & BIT(sig)) {
++		si.si_code = SI_TIMER;
++		si.si_value = timer_value[sig];
++	}
++	return si;
++}
++
 +/* Runs the handlers of what came. 0: none ran; 1: only such as let a call go on (SA_RESTART); 2: others. */
 +static int deliver(void)
 +{
@@ -1500,7 +1564,7 @@ index 0000000..6b6cef0
 +		}
 +		__wasm_handlers++;
 +		if (k.flags & SA_SIGINFO) {
-+			siginfo_t si = { .si_signo = sig };
++			siginfo_t si = info_of(sig);
 +			ucontext_t uc = { 0 };
 +			((void (*)(int, siginfo_t *, void *))k.handler)(sig, &si, &uc);
 +		} else {
@@ -1529,45 +1593,20 @@ index 0000000..6b6cef0
 +	return t;
 +}
 +
-+/* alarm() and setitimer(ITIMER_REAL): when the next is due; looked at by calls that wait. */
-+static uint64_t alarm_at, alarm_every;
-+static void ring(void)
-+{
-+	alarm_at = alarm_every ? now(1) + alarm_every : 0;
-+	LINUX(NR_kill, ul_syscall(SYS_getpid, 0, 0), SIGALRM);
-+}
-+
-+/* poll() until `end` (now(1); 0: never), a handler ran (-EINTR), or the alarm. */
++/* poll() until `end` (now(1); 0: never), or a handler ran (-EINTR). */
 +static long wait_poll(struct pollfd *p, uint32_t n, uint64_t end)
 +{
 +	for (;;) {
-+		uint64_t t = end || alarm_at ? now(1) : 0, to = end;
-+		long long ts[2];
-+		long r;
++		uint64_t t = end ? now(1) : 0, left = end > t ? end - t : 0;
++		long long ts[2] = { left / 1000000000, left % 1000000000 };
++		long r = LINUX(NR_ppoll, n ? (long)p : 0, n, end ? (long)ts : 0, 0, 8);
 +
-+		if (alarm_at && (!to || alarm_at < to)) to = alarm_at;
-+		if (to) {
-+			uint64_t left = to > t ? to - t : 0;
-+			ts[0] = left / 1000000000;
-+			ts[1] = left % 1000000000;
-+		}
-+		r = LINUX(NR_ppoll, n ? (long)p : 0, n, to ? (long)ts : 0, 0, 8);
-+		if (!r && alarm_at && now(1) >= alarm_at) {
-+			ring();
-+			r = -EINTR;
-+		}
 +		if (r != -EINTR) {
 +			if (!r && end && now(1) < end) continue;
 +			return r;
 +		}
 +		if (deliver()) return -EINTR;
 +	}
-+}
-+/* Before a call that may wait: only if the alarm could end it. */
-+static long wait_fd(int fd, int events)
-+{
-+	struct pollfd p = { fd, events };
-+	return alarm_at ? wait_poll(&p, 1, 0) : 0;
 +}
 +
 +static long io(int nr, int fd, const struct wasi_iovec *v, int n, long long at)
@@ -1576,9 +1615,7 @@ index 0000000..6b6cef0
 +
 +	for (;;) {
 +		uint32_t done = 0;
-+		long r = nr == SYS_read ? wait_fd(fd, POLLIN) : 0;
 +
-+		if (r < 0) return r;
 +		if (nr == SYS_read) e = __wasi_fd_read(fd, v, n, &done);
 +		else if (nr == SYS_write) e = __wasi_fd_write(fd, v, n, &done);
 +		else if (w) e = __wasi_fd_pwrite(fd, v, n, at, &done);
@@ -1592,20 +1629,12 @@ index 0000000..6b6cef0
 +static long do_wait4(int who, int *st, int flags, void *ru)
 +{
 +	long long k[18];
++	long r;
 +
-+	for (;;) {
-+		long r = LINUX(SYS_wait4, who, (long)st, flags | (alarm_at ? WNOHANG : 0), ru ? (long)k : 0);
-+
-+		if (r > 0 && ru) for (int i = 0; i < 18; i++) ((long *)ru)[i] = k[i];
-+		if (r == -EINTR) {
-+			if (deliver() > 1) return r;
-+			continue;
-+		}
-+		if (r || (flags & WNOHANG) || !alarm_at) return r;
-+		/* shortcut: with an alarm set, a child's end is seen up to 20 ms late. */
-+		r = wait_poll(0, 0, now(1) + 20000000);
-+		if (r < 0) return r;
-+	}
++	do r = LINUX(SYS_wait4, who, (long)st, flags, ru ? (long)k : 0);
++	while (r == -EINTR && deliver() < 2);
++	if (r > 0 && ru) for (int i = 0; i < 18; i++) ((long *)ru)[i] = k[i];
++	return r;
 +}
 +
 +static long do_ioctl(int fd, unsigned cmd, arg a)
@@ -1622,6 +1651,9 @@ index 0000000..6b6cef0
 +	case TIOCSPGRP: case FIONBIO: how = UL_IN, size = 4; break;
 +	case TIOCGWINSZ: how = UL_OUT, size = 8; break;
 +	case TIOCSWINSZ: how = UL_IN, size = 8; break;
++	case 0x4c04: /* LOOP_SET_STATUS64 */ how = UL_IN, size = 232; break;
++	case 0x4c05: /* LOOP_GET_STATUS64 */ how = UL_OUT, size = 232; break;
++	case 0x4c0a: /* LOOP_CONFIGURE */ how = UL_IN, size = 304; break;
 +	default:
 +		if (cmd >> 8 == 0x89) { /* struct ifreq, larger there */
 +			memcpy(req, P(a), 32);
@@ -1630,9 +1662,23 @@ index 0000000..6b6cef0
 +			return r;
 +		}
 +		if (cmd >> 8 == 0x12) how = UL_OUT, size = 4; /* <linux/fs.h>'s old ones */
++		if (cmd == 0xc020660b) { /* FS_IOC_FIEMAP: a list comes after the 32 bytes, its room is their 7th word */
++			how = UL_INOUT, size = 32 + 56 * ((unsigned *)P(a))[6];
++			break;
++		}
 +		if (cmd >> 30) how = cmd >> 30 == 1 ? UL_IN : cmd >> 30 == 2 ? UL_OUT : UL_INOUT, size = cmd >> 16 & 0x3fff;
 +	}
-+	return ul_call(SYS_ioctl, ul_imm(fd), ul_imm(cmd), ((struct ul_arg){ a ? how : UL_IMM, a ? size : 0, (uint32_t)a }));
++	/*
++	 * A shell blocks SIGTTOU to give the terminal away. The kernel does not know what is blocked, but
++	 * takes ignored for the same here.
++	 * shortcut: any other signal that is blocked and not caught still does its default at once.
++	 * That needs rt_sigprocmask() for programs in the kernel's kw_prog_refused().
++	 */
++	int tty = blocked & BIT(SIGTTOU) && (cmd == TIOCSPGRP || (cmd >= TCSETS && cmd <= TCSETSF));
++	if (tty) pp_sigaction(SIGTTOU, PP_SIG_IGN);
++	r = ul_call(SYS_ioctl, ul_imm(fd), ul_imm(cmd), ((struct ul_arg){ a ? how : UL_IMM, a ? size : 0, (uint32_t)a }));
++	if (tty) set_how(SIGTTOU, action[SIGTTOU].handler);
++	return r;
 +}
 +
 +/* The strings of an argv or envp, one after the other. */
@@ -1659,6 +1705,8 @@ index 0000000..6b6cef0
 +	unmap((size_t)s, a + e + 2);
 +	return r;
 +}
++
++extern char __stack_low[], __stack_high[]; /* the linker's */
 +
 +/* recvmsg() and sendmsg(): a control message's length has 64 bits there. */
 +static long do_msg(int out, int fd, struct msghdr *m, int flags)
@@ -1730,6 +1778,7 @@ index 0000000..6b6cef0
 +uint32_t __wasm_cloexec[WASM_FDS / 32];
 +/* From HELPER_FD on they are the host's helper's, kwwasi's, but for those the program opened there. */
 +#define HELPER_FD 512
++#define PROGRAM_FD "530" /* the program itself */
 +static uint32_t opened[WASM_FDS / 32];
 +static int foreign(arg fd)
 +{
@@ -1776,7 +1825,6 @@ index 0000000..6b6cef0
 +	if (*name) __wasm_syscall(SYS_prctl, PR_SET_NAME, (uint32_t)name, 0, 0, 0, 0);
 +	pid = 0;
 +	taken = 0;
-+	alarm_at = alarm_every = 0;
 +	for (int i = 1; i < _NSIG; i++)
 +		if (caught & BIT(i)) pp_sigaction(i, PP_SIG_CATCH);
 +	for (int i = 0; i < WASM_FDS; i++)
@@ -1785,12 +1833,13 @@ index 0000000..6b6cef0
 +}
 +
 +/* Calls that wait for a socket. */
++/* What one call carries: more is an E2BIG, and all of a buffer is copied, used or not. */
++#define MOST (128u << 10)
 +static long waiting(long nr, arg a, arg b, arg c, arg d, arg e, arg f)
 +{
 +	for (;;) {
-+		long r = nr == SYS_connect || nr == SYS_sendto || nr == SYS_sendmsg ? 0 : wait_fd(a, POLLIN);
++		long r;
 +
-+		if (r < 0) return r;
 +		if (nr == SYS_recvfrom) {
 +			socklen_t *len = P(f);
 +			r = ul_call(nr, ul_imm(a), ul_out(P(b), c), ul_imm(c), ul_imm(d),
@@ -1840,7 +1889,27 @@ index 0000000..6b6cef0
 +		for (uint32_t i = first; !r && i <= last; i++) mark(i, c & 4 /* CLOSE_RANGE_CLOEXEC */);
 +		return r;
 +	}
-+	case SYS_openat: return mark(LINUX(nr, a, b, c, d), c & O_CLOEXEC);
++	case SYS_readlinkat:
++	case SYS_openat:
++		/* There it is kwwasi, which has this program open. */
++		if (b && !strcmp(P(b), "/proc/self/exe")) b = (uintptr_t)"/proc/self/fd/" PROGRAM_FD;
++		if (nr == SYS_readlinkat) return LINUX(nr, a, b, c, d);
++		return mark(LINUX(nr, a, b, c, d), c & O_CLOEXEC);
++	case SYS_openat2: return mark(LINUX(nr, a, b, c, d), c && *(unsigned long long *)P(c) & O_CLOEXEC);
++	case SYS_memfd_create: return mark(LINUX(nr, a, b), b & 1 /* MFD_CLOEXEC */);
++	case SYS_waitid: {
++		int k[32] = { 0 };
++		long long ru[18];
++		siginfo_t *si = P(c);
++		r = linux(nr, a, b, (long)k, d, e ? (long)ru : 0, 0);
++		if (r) return r;
++		if (si) {
++			*si = (siginfo_t){ .si_signo = k[0], .si_errno = k[1], .si_code = k[2] };
++			si->si_pid = k[4], si->si_uid = k[5], si->si_status = k[6];
++		}
++		if (e) for (int i = 0; i < 18; i++) ((long *)P(e))[i] = ru[i];
++		return 0;
++	}
 +	case SYS_socket: return mark(LINUX(nr, a, b, c), b & SOCK_CLOEXEC);
 +	case SYS_dup3: return mark(LINUX(nr, a, b, c), c & O_CLOEXEC);
 +	case SYS_epoll_create1:
@@ -1875,7 +1944,13 @@ index 0000000..6b6cef0
 +	case SYS_set_tid_address:
 +	case SYS_getpid: return pid ? pid : (pid = ul_syscall(SYS_getpid, 0, 0));
 +	case SYS_prctl:
-+		if (a != PR_GET_NAME && a != PR_SET_NAME) return -EINVAL;
++		switch (a) {
++		case PR_GET_NAME: case PR_SET_NAME: break;
++		case PR_SET_KEEPCAPS: case PR_GET_KEEPCAPS: case PR_CAPBSET_READ: case PR_CAPBSET_DROP: case PR_CAP_AMBIENT:
++		case PR_SET_SECUREBITS: case PR_GET_SECUREBITS: case PR_SET_NO_NEW_PRIVS: case PR_GET_NO_NEW_PRIVS:
++		case PR_SET_CHILD_SUBREAPER: case PR_SET_DUMPABLE: case PR_GET_DUMPABLE: return LINUX(nr, a, b, c, d, e);
++		default: return -EINVAL;
++		}
 +		/* The process is the kernel's, and it has the name. */
 +		r = LINUX(SYS_openat, AT_FDCWD, (long)"/proc/self/comm", a == PR_GET_NAME ? O_RDONLY : O_WRONLY);
 +		if (r < 0) return r;
@@ -1912,6 +1987,9 @@ index 0000000..6b6cef0
 +		blocked &= ~(BIT(SIGKILL) | BIT(SIGSTOP));
 +		return 0;
 +	}
++	case SYS_sigaltstack: /* handlers run where the program is */
++		if (b) *(stack_t *)P(b) = (stack_t){ .ss_flags = SS_DISABLE };
++		return 0;
 +	case SYS_rt_sigpending: {
 +		uint64_t n = 0;
 +		if (caught & blocked) pp_sigtake(caught & blocked, &n);
@@ -1940,7 +2018,7 @@ index 0000000..6b6cef0
 +			if (taken & s) {
 +				int sig = __builtin_ctzll(taken & s) + 1;
 +				taken &= ~BIT(sig);
-+				if (b) *(siginfo_t *)P(b) = (siginfo_t){ .si_signo = sig };
++				if (b) *(siginfo_t *)P(b) = info_of(sig);
 +				return sig;
 +			}
 +			if (ts && now(1) >= end) return -EAGAIN;
@@ -1997,7 +2075,8 @@ index 0000000..6b6cef0
 +		}
 +		r = wait_poll(p, n, ts ? now(1) + ts[0] * 1000000000 + ts[1] : 0);
 +		if (r < 0) return r;
-+		for (int j = 0; j < 3; j++) if (set[j]) FD_ZERO(set[j]);
++		/* Linux writes no more than it was asked for, and perl has no more. */
++		for (int j = 0; j < 3; j++) if (set[j]) memset(set[j], 0, (a + 31) / 32 * 4);
 +		r = 0;
 +		for (int i = 0; i < n; i++) {
 +			if (p[i].revents & POLLNVAL) return -EBADF;
@@ -2020,28 +2099,33 @@ index 0000000..6b6cef0
 +		}
 +		return r;
 +	}
++	case SYS_getitimer:
 +	case SYS_setitimer: {
-+		long *v = P(b), *old = P(c);
-+		uint64_t left = alarm_at ? alarm_at - now(1) : 0;
-+		if (a != ITIMER_REAL) return -EINVAL;
-+		if (old) {
-+			old[0] = alarm_every / 1000000000, old[1] = alarm_every % 1000000000 / 1000;
-+			old[2] = left / 1000000000, old[3] = left % 1000000000 / 1000;
-+		}
-+		alarm_every = v[0] * 1000000000ull + v[1] * 1000ull;
-+		left = v[2] * 1000000000ull + v[3] * 1000ull;
-+		alarm_at = left ? now(1) + left : 0;
-+		return 0;
++		long *new = P(b), *old = nr == SYS_getitimer ? new : P(c);
++		long long k[4], was[4];
++		if (nr == SYS_setitimer && new) for (int i = 0; i < 4; i++) k[i] = new[i];
++		r = nr == SYS_getitimer ? LINUX(nr, a, (long)was) : LINUX(nr, a, new ? (long)k : 0, (long)was);
++		if (!r && old) for (int i = 0; i < 4; i++) old[i] = was[i];
++		return r;
 +	}
 +
 +	case SYS_execve: return do_execve(P(a), P(b), P(c));
 +	case SYS_wait4: return do_wait4(a, P(b), c, P(d));
 +
-+	case SYS_connect:
++	/* shortcut: sendmsg() and recvmsg() of much more than MOST fail, until a program does that. */
 +	case SYS_sendto:
++		for (size_t sent = 0;;) {
++			size_t n = c - sent < MOST ? c - sent : MOST;
++
++			r = waiting(nr, a, b + sent, n, d, e, f);
++			if (r < 0) return sent ? sent : r;
++			sent += r;
++			if (r < n || sent == c) return sent;
++		}
++	case SYS_recvfrom: return waiting(nr, a, b, (size_t)c < MOST ? c : MOST, d, e, f);
++	case SYS_connect:
 +	case SYS_sendmsg:
-+	case SYS_recvmsg:
-+	case SYS_recvfrom: return waiting(nr, a, b, c, d, e, f);
++	case SYS_recvmsg: return waiting(nr, a, b, c, d, e, f);
 +	case SYS_accept: return mark(waiting(SYS_accept4, a, b, c, 0, 0, 0), 0);
 +	case SYS_accept4: return mark(waiting(nr, a, b, c, d, 0, 0), d & SOCK_CLOEXEC);
 +	case SYS_getsockname:
@@ -2053,7 +2137,31 @@ index 0000000..6b6cef0
 +		return r;
 +	}
 +
-+	case SYS_prlimit64: return c ? -EPERM : LINUX(nr, a, b, 0, d); /* kwwasi needs its own limits */
++	case SYS_timer_create: {
++		/* The value for the signal has 64 bits there. */
++		struct { union sigval value; int signo, notify, tid; } *e = P(b);
++		struct { long long value; int signo, notify, tid, pad[11]; } k;
++
++		if (!e) return LINUX(nr, a, 0, c);
++		memset(&k, 0, sizeof(k));
++		k.value = (unsigned long)e->value.sival_ptr;
++		k.signo = e->signo;
++		k.notify = e->notify;
++		k.tid = e->tid;
++		r = LINUX(nr, a, (long)&k, c);
++		if (!r && k.notify != SIGEV_NONE && k.signo > 0 && k.signo < _NSIG) {
++			timed |= BIT(k.signo);
++			timer_value[k.signo] = e->value;
++		}
++		return r;
++	}
++	case SYS_prlimit64:
++		/* kwwasi, which this process is too, needs its memory and descriptors. */
++		if (c && (b == RLIMIT_AS || b == RLIMIT_DATA || b == RLIMIT_STACK || b == RLIMIT_NOFILE)) return -EPERM;
++		r = LINUX(nr, a, b, c, d);
++		/* The stack is in the program's own memory. python counts on a limit below the stack's highest address. */
++		if (!r && !a && b == RLIMIT_STACK && d) ((struct rlimit *)P(d))->rlim_cur = __stack_high - __stack_low - 65536;
++		return r;
 +	case SYS_statfs64:
 +	case SYS_fstatfs64: {
 +		struct { long long type, bsize, blocks, bfree, bavail, files, ffree; int fsid[2]; long long namelen, frsize, flags, spare[4]; } k;
@@ -2281,6 +2389,69 @@ index 0000000..927f0d8
 +	va_end(ap);
 +	return __syscall_ret(__syscall(n, a[0], a[1], a[2], a[3], a[4], a[5]));
 +}
+diff --git a/src/network/wasm32/recvmmsg.c b/src/network/wasm32/recvmmsg.c
+new file mode 100644
+index 0000000..8d30b2d
+--- /dev/null
++++ b/src/network/wasm32/recvmmsg.c
+@@ -0,0 +1,34 @@
++#define _GNU_SOURCE
++#include <sys/socket.h>
++#include <errno.h>
++#include <limits.h>
++#include <time.h>
++
++/* As sendmmsg(). Linux too looks at the time only after a message. */
++int recvmmsg(int fd, struct mmsghdr *v, unsigned int n, unsigned int flags, struct timespec *timeout)
++{
++	struct timespec now, end;
++	int i;
++
++	if (timeout) {
++		if (timeout->tv_sec < 0 || timeout->tv_nsec >= 1000000000UL) {
++			errno = EINVAL;
++			return -1;
++		}
++		clock_gettime(CLOCK_MONOTONIC, &end);
++		end.tv_sec += timeout->tv_sec;
++		end.tv_nsec += timeout->tv_nsec;
++	}
++	if (n > IOV_MAX) n = IOV_MAX;
++	for (i = 0; i < n; i++) {
++		ssize_t r = recvmsg(fd, &v[i].msg_hdr, flags & ~MSG_WAITFORONE);
++		if (r < 0) return i ? i : -1;
++		v[i].msg_len = r;
++		if (flags & MSG_WAITFORONE) flags |= MSG_DONTWAIT;
++		if (timeout) {
++			clock_gettime(CLOCK_MONOTONIC, &now);
++			if ((end.tv_sec - now.tv_sec) * 1000000000LL + end.tv_nsec - now.tv_nsec <= 0) return i + 1;
++		}
++	}
++	return i;
++}
+diff --git a/src/network/wasm32/sendmmsg.c b/src/network/wasm32/sendmmsg.c
+new file mode 100644
+index 0000000..7f67aec
+--- /dev/null
++++ b/src/network/wasm32/sendmmsg.c
+@@ -0,0 +1,17 @@
++#define _GNU_SOURCE
++#include <sys/socket.h>
++#include <limits.h>
++
++/* The kernel's struct mmsghdr has 64 bits: one message after the other, as on architectures of 64 bits. */
++int sendmmsg(int fd, struct mmsghdr *v, unsigned int n, unsigned int flags)
++{
++	int i;
++
++	if (n > IOV_MAX) n = IOV_MAX;
++	for (i = 0; i < n; i++) {
++		ssize_t r = sendmsg(fd, &v[i].msg_hdr, flags);
++		if (r < 0) return i ? i : -1;
++		v[i].msg_len = r;
++	}
++	return i;
++}
 diff --git a/src/process/wasm32/_Fork.c b/src/process/wasm32/_Fork.c
 new file mode 100644
 index 0000000..2d23300
@@ -2302,10 +2473,10 @@ index 0000000..2d23300
 +}
 diff --git a/src/process/wasm32/posix_spawn.c b/src/process/wasm32/posix_spawn.c
 new file mode 100644
-index 0000000..2bc7fb8
+index 0000000..49c563c
 --- /dev/null
 +++ b/src/process/wasm32/posix_spawn.c
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,59 @@
 +#define _GNU_SOURCE
 +#include <spawn.h>
 +#include <errno.h>
@@ -2332,7 +2503,8 @@ index 0000000..2bc7fb8
 +	int e;
 +
 +	if (!attr) attr = &none;
-+	if (attr->__flags & ~(POSIX_SPAWN_SETSIGMASK|POSIX_SPAWN_SETSIGDEF|POSIX_SPAWN_SETPGROUP|POSIX_SPAWN_SETSID)) return ENOTSUP;
++	/* POSIX_SPAWN_USEVFORK only asks for speed. */
++	if (attr->__flags & ~(POSIX_SPAWN_USEVFORK|POSIX_SPAWN_SETSIGMASK|POSIX_SPAWN_SETSIGDEF|POSIX_SPAWN_SETPGROUP|POSIX_SPAWN_SETSID)) return ENOTSUP;
 +	if (attr->__flags & POSIX_SPAWN_SETSID) s.flags |= PP_SPAWN_SETSID;
 +	if (attr->__flags & POSIX_SPAWN_SETPGROUP) s.flags |= PP_SPAWN_SETPGROUP, s.pgroup = attr->__pgrp;
 +	if (attr->__flags & POSIX_SPAWN_SETSIGDEF) memcpy(&s.sigdefault, &attr->__def, 8);
@@ -2416,10 +2588,10 @@ index 0000000..9ba8838
 +}
 diff --git a/src/setjmp/wasm32/setjmp.c b/src/setjmp/wasm32/setjmp.c
 new file mode 100644
-index 0000000..085766f
+index 0000000..864313e
 --- /dev/null
 +++ b/src/setjmp/wasm32/setjmp.c
-@@ -0,0 +1,336 @@
+@@ -0,0 +1,341 @@
 +/*
 + * setjmp(), longjmp() and fork(), with binaryen's Asyncify, which the program
 + * must be put through (wasm-opt --asyncify): the program's stack is unwound
@@ -2429,8 +2601,7 @@ index 0000000..085766f
 + *
 + * Asyncify makes code two to three times slower, so only those functions go
 + * through it that can be below a fork() or setjmp(): wasm-asyncify-list finds
-+ * them. Signal handlers and callbacks of the C library, as qsort()'s, are
-+ * taken to call neither.
++ * them. Signal handlers are taken to call neither.
 + *
 + * A forked process is this program started again, which gets this one's memory
 + * through a pipe before anything else runs.
@@ -2460,8 +2631,11 @@ index 0000000..085766f
 +static int value, rewinding;
 +static uintptr_t stack_pointer;
 +
-+/* What setjmp() saved. Dead ones, of functions that returned, are freed by the next setjmp(). */
-+struct saved { struct saved *next; void *env; uintptr_t sp; int handlers; size_t len; char data[]; };
++/*
++ * What setjmp() saved. Dead ones, of functions that returned, are freed by the next setjmp().
++ * The jmp_buf has only the number: a program may copy it away and back, as bash does.
++ */
++struct saved { struct saved *next; int id; void *env; uintptr_t sp; int handlers; size_t len; char data[]; };
 +static struct saved *saves;
 +
 +static inline uintptr_t get_sp(void)
@@ -2539,9 +2713,11 @@ index 0000000..085766f
 +{
 +	size_t len = stack.f.cur - stack.data;
 +	struct saved **p = &saves, *s;
++	static int id;
 +
++	/* The same place in the program again, or a deeper one, which returned. */
 +	while ((s = *p))
-+		if (s->env == env || s->sp < stack_pointer) {
++		if (s->sp < stack_pointer || (s->env == env && s->sp == stack_pointer && s->len == len)) {
 +			*p = s->next;
 +			free(s);
 +		} else {
@@ -2550,7 +2726,8 @@ index 0000000..085766f
 +	s = malloc(sizeof(*s) + len);
 +	if (!s)
 +		abort();
-+	*s = (struct saved){ saves, env, stack_pointer, __wasm_handlers, len };
++	env->__jb[0] = ++id;
++	*s = (struct saved){ saves, id, env, stack_pointer, __wasm_handlers, len };
 +	memcpy(s->data, stack.data, len);
 +	saves = s;
 +}
@@ -2558,7 +2735,7 @@ index 0000000..085766f
 +{
 +	struct saved *s = saves;
 +
-+	while (s && s->env != env)
++	while (s && s->id != env->__jb[0])
 +		s = s->next;
 +	if (!s)
 +		abort();
@@ -2869,4 +3046,25 @@ index 0000000..b33ec78
 +{
 +	pthread_t self = __pthread_self();
 +	if (self->cancel && !self->canceldisable) pthread_exit(PTHREAD_CANCELED);
++}
+diff --git a/src/thread/wasm32/pthread_getattr_np.c b/src/thread/wasm32/pthread_getattr_np.c
+new file mode 100644
+index 0000000..6a3f301
+--- /dev/null
++++ b/src/thread/wasm32/pthread_getattr_np.c
+@@ -0,0 +1,15 @@
++#define _GNU_SOURCE
++#include "pthread_impl.h"
++
++/* The linker's. python puts off freeing objects when the stack it is told of here is nearly full. */
++extern char __stack_low[], __stack_high[];
++
++/* There is the one thread only. */
++int pthread_getattr_np(pthread_t t, pthread_attr_t *a)
++{
++	*a = (pthread_attr_t){0};
++	a->_a_detach = t->detach_state>=DT_DETACHED;
++	a->_a_stackaddr = (uintptr_t)__stack_high;
++	a->_a_stacksize = __stack_high - __stack_low;
++	return 0;
 +}

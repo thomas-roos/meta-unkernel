@@ -7,21 +7,23 @@ times slower, and would take every function that calls through a pointer.
 Here such a call reaches the functions of its type only. The module needs its
 names.
 
-Taken for granted: signal handlers, and the callbacks of the functions in
-NEVER, call neither fork() nor setjmp(). (longjmp() is no matter.) In a handler
-the library notices, see setjmp.c.
+Taken for granted: signal handlers, and what the C library's stdio and regular
+expressions call, use neither fork() nor setjmp(). (longjmp() is no matter.) In
+a handler the library notices, see setjmp.c. Not so for qsort(): gawk compiles
+an expression, with setjmp(), in what it calls.
 """
 import collections
 import re
 import sys
 
-# These call through pointers of common types, or are the bottom of the stack.
+# The C library's that call through pointers of common types, and the bottom of the stack. Whole names:
+# a program has its own, as less's getchr(), and one that is left out here wrongly breaks its stack.
 NEVER = re.compile(
-    r"__wasm_drive|__wasm_catch|deliver|smoothsort|trinkle|sift|qsort.*|bsearch|"
-    r"tre_.*|reg(comp|exec|error|free)|v?[sfda]?n?printf(_core)?|vf?w?printf|"
-    r"__stdio_.*|__fwritex|__overflow|__uflow|__toread|__towrite|fflush.*|"
-    r"fclose|fopen.*|fdopen|fread.*|fwrite.*|_?_?fseek.*|f?put[cs].*|f?get[cs].*|"
-    r"getdelim|getline")
+    r"__wasm_drive|__wasm_catch|deliver|"
+    r"tre_.*|reg(comp|exec|error|free)|v?(s|sn|d|f)?printf|v?[fs]?wprintf|printf_core|wprintf_core|"
+    r"__stdio_.*|__fwritex|__overflow|__uflow|__toread|__towrite|"
+    r"fopen(cookie)?|fdopen|fclose|(__)?fseeko?(_unlocked)?|"
+    r"(fflush|fread|fwrite|f?put[cs]|f?get[cs]|putchar|getchar)(_unlocked)?|getdelim|getline")
 NAME = r'\$(?:"[^"]*"|[^\s()]+)'
 
 
