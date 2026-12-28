@@ -39,5 +39,8 @@ do_install() {
     for d in asm asm-generic linux misc mtd rdma scsi sound video; do
         cp -R --no-preserve=ownership ${STAGING_INCDIR}/$d $inc/
     done
+    # musl's 64 bit time would select the kernel's short struct input_event.
+    sed -i 's/^#if (__BITS_PER_LONG != 32 || !defined(__USE_TIME_BITS64)) && !defined(__KERNEL__)$/#if 1/' $inc/linux/input.h
+    grep -q '^#if 1$' $inc/linux/input.h || bbfatal "linux/input.h changed: check struct input_event"
     printf '%s\n' '#define __BITS_PER_LONG 32' '#include <asm-generic/bitsperlong.h>' > $inc/asm/bitsperlong.h
 }

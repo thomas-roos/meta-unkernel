@@ -32,7 +32,7 @@ Signed-off-by: Thomas Roos <thomas@roosesweb.de>
  arch/wasm32/bits/setjmp.h            |   1 +
  arch/wasm32/bits/shm.h               |  31 ++
  arch/wasm32/bits/signal.h            | 121 +++++
- arch/wasm32/bits/syscall.h.in        | 319 +++++++++++++
+ arch/wasm32/bits/syscall.h.in        | 319 ++++++++++++
  arch/wasm32/bits/user.h              |   2 +
  arch/wasm32/crt_arch.h               |   1 +
  arch/wasm32/kstat.h                  |   0
@@ -44,7 +44,7 @@ Signed-off-by: Thomas Roos <thomas@roosesweb.de>
  src/env/wasm32/__libc_start_main.c   |  52 ++
  src/env/wasm32/__set_thread_area.c   |   7 +
  src/internal/wasm32/posix-proc.h     | 152 ++++++
- src/internal/wasm32/syscall.c        | 891 +++++++++++++++++++++++++++++++++++
+ src/internal/wasm32/syscall.c        | 914 +++++++++++++++++++++++++++++++++++
  src/internal/wasm32/unkernel-linux.h | 100 ++++
  src/internal/wasm32/wasm.h           |  36 ++
  src/process/wasm32/_Fork.c           |  13 +
@@ -56,7 +56,7 @@ Signed-off-by: Thomas Roos <thomas@roosesweb.de>
  src/string/wasm32/memcpy.c           |   2 +
  src/string/wasm32/memmove.c          |   2 +
  src/string/wasm32/memset.c           |   2 +
- 35 files changed, 2331 insertions(+)
+ 35 files changed, 2354 insertions(+)
 
 diff --git a/arch/wasm32/atomic_arch.h b/arch/wasm32/atomic_arch.h
 new file mode 100644
@@ -1089,10 +1089,10 @@ index 0000000..ad7862b
 +#endif
 diff --git a/src/internal/wasm32/syscall.c b/src/internal/wasm32/syscall.c
 new file mode 100644
-index 0000000..6069ee0
+index 0000000..3989e9f
 --- /dev/null
 +++ b/src/internal/wasm32/syscall.c
-@@ -0,0 +1,891 @@
+@@ -0,0 +1,914 @@
 +/*
 + * Linux's system calls for a WebAssembly program: those that wait for data
 + * (read, write) are WASI's, the others go to the guest's kernel through
@@ -1330,6 +1330,29 @@ index 0000000..6069ee0
 +		if ((size_t)before + before->size == at) *before = (struct hole){ h->next, before->size + h->size };
 +	}
 +	return 0;
++}
++hidden long __wasm_syscall(long, long long, long long, long long, long long, long long, long long);
++/* A private mapping of a file is a copy. A shared one would have to follow the file: not here. */
++static long map_file(size_t n, int flags, int fd, unsigned long page)
++{
++	long at, r;
++	size_t got = 0;
++
++	if ((flags & MAP_FIXED) || !n) return -EINVAL;
++	if ((flags & MAP_TYPE) != MAP_PRIVATE) return -ENODEV;
++	at = map(n);
++	if ((unsigned long)at > -4096ul) return at;
++	while (got < n) {
++		r = __wasm_syscall(SYS_pread64, fd, at + got, n - got, page * 4096ll + got, 0, 0);
++		if (r == -EINTR) continue;
++		if (r < 0) {
++			unmap(at, n);
++			return r == -ESPIPE ? -ENODEV : r;
++		}
++		if (!r) break;
++		got += r;
++	}
++	return at;
 +}
 +static size_t do_brk(size_t to)
 +{
@@ -1761,7 +1784,7 @@ index 0000000..6069ee0
 +		return r;
 +	case SYS_ioctl: return do_ioctl(a, b, c);
 +
-+	case SYS_mmap2: return d & MAP_ANONYMOUS ? d & MAP_FIXED ? -EINVAL : map(b) : -ENODEV;
++	case SYS_mmap2: return d & MAP_ANONYMOUS ? d & MAP_FIXED ? -EINVAL : map(b) : map_file(b, d, e, f);
 +	case SYS_munmap: return unmap(a, b);
 +	case SYS_brk: return do_brk(a);
 +	case SYS_madvise:
