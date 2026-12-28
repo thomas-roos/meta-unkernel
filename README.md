@@ -268,8 +268,8 @@ Limits:
   `fork()`. `long` has 32 bits, and ioctls whose structures hold pointers are
   not converted.
 - A signal handler runs at the end of a system call or in a `setjmp()`. It
-  cannot call `fork()` or `setjmp()`, nor can a callback of the C library's, as
-  `qsort()`'s.
+  cannot call `fork()` or `setjmp()`. A callback of `qsort()`'s or `bsearch()`'s
+  can; those of other functions of the C library cannot.
 
 Speed, the same image with busybox for aarch64 (musl too) and for wasm
 (2026-12-28, Ryzen 9 9900X, Node.js 24, 2 CPUs, median of 3 runs):
@@ -312,6 +312,34 @@ static musl):
 | subshell (`fork`) | 0.05 ms | 0.55 ms | 11 times as long |
 
 A system call takes 0.3 µs, 4 kB through a pipe 0.8 µs.
+
+### WebAssembly as an architecture
+
+With `MACHINE = "unkernel-wasm32"` (and `DISTRO = "unkernel-wasm"`) `wasm32` is
+an architecture like any other: recipes are built unchanged, by OE-Core's own
+clang, compiler-rt, libc++ and musl, with `TARGET_ARCH = "wasm32"`. The machine
+`unkernel` with its aarch64 user space is not touched by this.
+
+- `conf/machine/include/wasm/tune-wasm32.inc` is the tune file.
+- `classes/wasm32-arch.bbclass` holds what is different for all recipes, and the
+  few settings that single ones need (`:pn-<recipe>:wasm32`), so that no recipe
+  has to know the architecture. `site/` has the answers for configure scripts.
+- `clang-cross` gets a wrapper, `wasm-clang`: it adds the C library's start and
+  runs Asyncify when a program is linked.
+- Binaryen is built from source (`binaryen-native`).
+
+There is no dynamic linker. A shared library is a static one with a list of what
+it needs, so `-lfoo` works as usual, but not `dlopen()`: no loadable modules.
+
+Limits that the ptests of other packages show, besides those above:
+
+- What waits for a thread waits for ever: `pthread_create()` fails.
+- A program that only computes hears a signal at its next system call. Only a
+  signal that ends it, as `SIGKILL`, works at once.
+- Very deep recursion ends a program without an error it could handle: the
+  engine has a stack of its own, whose size the program does not see.
+- No `signalfd()`, no `rt_sigqueueinfo()`, no System V IPC, and `ulimit -n`
+  cannot be changed.
 
 ### Doom
 
