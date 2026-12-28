@@ -1,2 +1,5 @@
 #!/bin/sh
-exec ./mmap-test
+rc=0
+./mmap-test || rc=1
+./fork-test || rc=1
+exit $rc

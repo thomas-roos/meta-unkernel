@@ -50,13 +50,13 @@ Signed-off-by: Thomas Roos <thomas@roosesweb.de>
  src/process/wasm32/_Fork.c           |  13 +
  src/process/wasm32/posix_spawn.c     |  82 ++++
  src/process/wasm32/vfork.c           |   7 +
- src/setjmp/wasm32/setjmp.c           | 298 ++++++++++++
+ src/setjmp/wasm32/setjmp.c           | 321 ++++++++++++
  src/signal/wasm32/siglongjmp.c       |   8 +
  src/signal/wasm32/sigsetjmp.c        |   1 +
  src/string/wasm32/memcpy.c           |   2 +
  src/string/wasm32/memmove.c          |   2 +
  src/string/wasm32/memset.c           |   2 +
- 35 files changed, 2354 insertions(+)
+ 35 files changed, 2377 insertions(+)
 
 diff --git a/arch/wasm32/atomic_arch.h b/arch/wasm32/atomic_arch.h
 new file mode 100644
@@ -2277,10 +2277,10 @@ index 0000000..9ba8838
 +}
 diff --git a/src/setjmp/wasm32/setjmp.c b/src/setjmp/wasm32/setjmp.c
 new file mode 100644
-index 0000000..b43d4e8
+index 0000000..f4e3355
 --- /dev/null
 +++ b/src/setjmp/wasm32/setjmp.c
-@@ -0,0 +1,298 @@
+@@ -0,0 +1,321 @@
 +/*
 + * setjmp(), longjmp() and fork(), with binaryen's Asyncify, which the program
 + * must be put through (wasm-opt --asyncify): the program's stack is unwound
@@ -2291,6 +2291,7 @@ index 0000000..b43d4e8
 + */
 +#define _GNU_SOURCE
 +#include <errno.h>
++#include <fcntl.h>
 +#include <setjmp.h>
 +#include <signal.h>
 +#include <stdlib.h>
@@ -2415,15 +2416,31 @@ index 0000000..b43d4e8
 +}
 +
 +/*
-+ * The memory's way to the child: runs of pages that are not zero, each with
-+ * its address and length, then one of length 0.
++ * The memory's way to the child: `image`, then the runs of pages in it that
++ * are not zero, as one read or write. The child reads over its own memory,
++ * `image` too, but that is the same there: nothing changes it once it is sent.
 + */
 +#define PAGE 4096
++#define RUNS 63
 +#define WASI_EINTR 27 /* for a signal that is not taken yet: it stays */
-+static struct run { uint32_t at, len; } run;
++static _Alignas(1024) struct { uint32_t size, n; uintptr_t sp; struct wasi_iovec run[RUNS]; } image;
 +static struct wasi_iovec iov;
 +static uint32_t done;
 +
++/* Nothing for the child in this page: it is zero, or of the stack that is not in use. */
++static int zero(uint32_t at)
++{
++	extern char __stack_low[];
++	/* Address 0 is a page like others here. */
++	const volatile uint64_t *p = (void *)at;
++
++	if (at >= (uintptr_t)__stack_low && at + PAGE <= stack_pointer)
++		return 1;
++	for (int i = 0; i < PAGE / 8; i += 4)
++		if (p[i] | p[i + 1] | p[i + 2] | p[i + 3])
++			return 0;
++	return 1;
++}
 +static int send_all(int fd, uint32_t at, uint32_t len)
 +{
 +	while (len) {
@@ -2440,39 +2457,41 @@ index 0000000..b43d4e8
 +	}
 +	return 0;
 +}
-+static int zero(uint32_t at)
-+{
-+	/* Address 0 is a page like others here. */
-+	const volatile uint64_t *p = (void *)at;
-+	for (int i = 0; i < PAGE / 8; i++)
-+		if (p[i])
-+			return 0;
-+	return 1;
-+}
 +static int send_memory(int fd)
 +{
-+	uint32_t size = __builtin_wasm_memory_size(0) << 16, at = 0;
-+	struct run first = { size, stack_pointer };
++	uint32_t at = 0, n = 0, sent = 0;
 +
-+	if (send_all(fd, (uint32_t)&first, sizeof(first)))
-+		return -1;
-+	while (at < size) {
-+		struct run r;
++	/* Before the scan: its page is not a zero one. */
++	image.size = __builtin_wasm_memory_size(0) << 16;
++	image.sp = stack_pointer;
++	while (at < image.size) {
++		uint32_t from;
 +
 +		if (zero(at)) {
 +			at += PAGE;
 +			continue;
 +		}
-+		r.at = at;
-+		while (at < size && !zero(at))
++		from = at;
++		/* The last one takes all that is left. */
++		while (at < image.size && (n == RUNS - 1 || !zero(at)))
 +			at += PAGE;
-+		r.len = at - r.at;
-+		if (send_all(fd, (uint32_t)&r, sizeof(r)) || send_all(fd, r.at, r.len))
++		image.run[n++] = (struct wasi_iovec){ (void *)from, at - from };
++	}
++	image.n = n;
++	if (send_all(fd, (uint32_t)&image, sizeof(image)))
++		return -1;
++	while (__wasi_fd_write(fd, image.run, n, &sent) == WASI_EINTR);
++	/* A signal or a full pipe may have cut it. */
++	for (uint32_t i = 0; i < n; i++) {
++		uint32_t len = image.run[i].len, skip = sent < len ? sent : len;
++
++		sent -= skip;
++		if (send_all(fd, (uint32_t)image.run[i].base + skip, len - skip))
 +			return -1;
 +	}
-+	return send_all(fd, (uint32_t)&(struct run){ 0, 0 }, sizeof(run));
++	return 0;
 +}
-+/* Only locals, which are not in the memory that this overwrites, and `run`, `iov` and `done`, set again before each use. */
++/* Only locals, which are not in the memory that this overwrites, and `iov` and `done`, set again before each use. */
 +static inline __attribute__((always_inline)) void take(int fd, uint32_t at, uint32_t len)
 +{
 +	while (len) {
@@ -2488,23 +2507,25 @@ index 0000000..b43d4e8
 +}
 +__attribute__((noinline)) static uintptr_t take_memory(int fd)
 +{
-+	uint32_t size, at, len;
-+	uintptr_t sp;
++	uint32_t got = 0;
++	int e;
 +
-+	take(fd, (uint32_t)&run, sizeof(run));
-+	size = run.at;
-+	sp = run.len;
-+	if (size > __builtin_wasm_memory_size(0) << 16)
-+		if (__builtin_wasm_memory_grow(0, (size >> 16) - __builtin_wasm_memory_size(0)) == (size_t)-1)
++	take(fd, (uint32_t)&image, sizeof(image));
++	if (image.size > __builtin_wasm_memory_size(0) << 16)
++		if (__builtin_wasm_memory_grow(0, (image.size >> 16) - __builtin_wasm_memory_size(0)) == (size_t)-1)
 +			__wasi_proc_exit(126);
-+	for (;;) {
-+		take(fd, (uint32_t)&run, sizeof(run));
-+		at = *(volatile uint32_t *)&run.at;
-+		len = *(volatile uint32_t *)&run.len;
-+		if (!len)
-+			return sp;
-+		take(fd, at, len);
++	do e = __wasi_fd_read(fd, image.run, image.n, &done);
++	while (e == WASI_EINTR);
++	if (e)
++		__wasi_proc_exit(126);
++	got = *(volatile uint32_t *)&done;
++	for (uint32_t i = 0; i < image.n; i++) {
++		uint32_t len = image.run[i].len, skip = got < len ? got : len;
++
++		got -= skip;
++		take(fd, (uint32_t)image.run[i].base + skip, len - skip);
 +	}
++	return image.sp;
 +}
 +
 +static long parent(void)
@@ -2524,6 +2545,8 @@ index 0000000..b43d4e8
 +	for (int i = pipe_fds[0], j = 14; j >= 10; j--, i /= 10) var[j] = '0' + i % 10;
 +	e = pp_spawn(&(struct pp_spawn){ .path = __wasm_self(), .argv = (void *)__wasm_argv, .envp = envp, .actions = act, .n_actions = n }, &pid);
 +	__syscall(SYS_close, pipe_fds[0]);
++	/* Room for all of it, so that this one need not wait for the child. Without it, it waits. */
++	if (!e) __syscall(SYS_fcntl64, pipe_fds[1], F_SETPIPE_SZ, 1 << 20);
 +	/* A child that dies before it has all of it leaves this one with an EPIPE. */
 +	if (!e) send_memory(pipe_fds[1]);
 +	__syscall(SYS_close, pipe_fds[1]);
