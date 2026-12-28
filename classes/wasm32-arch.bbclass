@@ -12,6 +12,8 @@ BASE_DEFAULT_DEPS:wasm32 = "virtual/cross-cc virtual/libc"
 PROVIDES:append:pn-compiler-rt:wasm32 = " libgcc"
 PREFERRED_PROVIDER_libgcc:wasm32 = "compiler-rt"
 RPROVIDES:compiler-rt:append:wasm32 = " libgcc"
+# A program has it linked in, so the package for the image has no files. Recipes name it still.
+ALLOW_EMPTY:compiler-rt:pn-compiler-rt:wasm32 = "1"
 PACKAGECONFIG:pn-libcxx:wasm32 = "exceptions llvm-unwind"
 # The names of libunwind are exported with __declspec() where there is no ELF.
 CFLAGS:append:pn-libcxx:wasm32 = " -fwasm-exceptions -D_LIBUNWIND_HIDE_SYMBOLS"
@@ -41,6 +43,21 @@ PACKAGECONFIG_CONFARGS:append:pn-perl:wasm32 = " \
     -Ddoublesize=8 -Dlongdblsize=16 -Dsizesize=4 -Dfpossize=16 -Dlseeksize=8 \
     -Duidsize=4 -Dgidsize=4 -Dtimesize=8 -Dbyteorder=12345678 -Uusedl"
 
+# The recipe asks for threads in the function. A -Uusethreads after it reaches only the first of perl-cross's two passes.
+python () {
+    if d.getVar('PN') == 'perl' and 'wasm32' in d.getVar('OVERRIDES').split(':'):
+        configure = d.getVar('do_configure', False)
+        if '-Dusethreads' not in configure:
+            bb.fatal("perl's do_configure has changed: no -Dusethreads")
+        d.setVar('do_configure', configure.replace('-Dusethreads', '-Uusethreads'))
+}
+
+# For 64 bits perl-cross has printf's "Ld", which musl refuses. This is so on every machine of 32 bits with musl.
+do_configure:prepend:pn-perl:wasm32() {
+    sed -i "s/'\"L\([diouxX]\)\"'/'\"ll\1\"'/" ${B}/cnf/configure_pfmt.sh
+    grep -q "define ivdformat '\"lld\"'" ${B}/cnf/configure_pfmt.sh || bbfatal "perl-cross has changed: configure_pfmt.sh"
+}
+
 # openssl's own way to add an architecture.
 WASM32_OPENSSL_CONF = "${@bb.utils.which(d.getVar('BBPATH'), 'site/openssl/wasm32.conf')}"
 WASM32_OPENSSL_CONF[vardepvalue] = ""
@@ -54,6 +71,12 @@ do_configure:prepend:pn-openssl:wasm32() {
 # libffi has WebAssembly only in a page with JavaScript, by Emscripten. Without it: no ctypes.
 DEPENDS:remove:pn-python3:wasm32 = "libffi"
 CACHED_CONFIGUREVARS:append:pn-python3:wasm32 = " py_cv_module__ctypes=n/a py_cv_module__ctypes_test=n/a"
+# These modules are part of the program, no files of their own.
+ALLOW_EMPTY:python3-codecs:pn-python3:wasm32 = "1"
+ALLOW_EMPTY:python3-gdbm:pn-python3:wasm32 = "1"
+ALLOW_EMPTY:python3-mmap:pn-python3:wasm32 = "1"
+ALLOW_EMPTY:python3-resource:pn-python3:wasm32 = "1"
+ALLOW_EMPTY:python3-syslog:pn-python3:wasm32 = "1"
 
 # perl-cross builds a built-in module with "make static", which leaves out its .pm files.
 do_configure:append:pn-perl:wasm32() {
@@ -91,12 +114,30 @@ RDEPENDS:perl-module-compress-raw-zlib:remove:pn-perl:wasm32 = "perl-module-dyna
 RDEPENDS:perl-module-digest-sha:remove:pn-perl:wasm32 = "perl-module-dynaloader"
 RDEPENDS:perl-module-extutils-cbuilder-base:remove:pn-perl:wasm32 = "perl-module-dynaloader"
 RDEPENDS:perl-module-sys-syslog:remove:pn-perl:wasm32 = "perl-module-dynaloader"
+# Nor are there threads: a program that finds "require threads" to work waits for one for ever.
+RDEPENDS:perl-module-perl5db:remove:pn-perl:wasm32 = "perl-module-threads perl-module-threads-shared"
+RDEPENDS:perl-module-thread:remove:pn-perl:wasm32 = "perl-module-threads perl-module-threads-shared"
+RDEPENDS:perl-module-thread-queue:remove:pn-perl:wasm32 = "perl-module-threads perl-module-threads-shared"
 # perl makes these packages while it packages, so BitBake does not look at their dependencies by itself.
-WASM32_PERL_VARDEPS = "${@' '.join('RDEPENDS:perl-module-' + m for m in 'compress-raw-bzip2 compress-raw-zlib digest-sha extutils-cbuilder-base sys-syslog'.split())}"
+WASM32_PERL_VARDEPS = "${@' '.join('RDEPENDS:perl-module-' + m for m in 'compress-raw-bzip2 compress-raw-zlib digest-sha extutils-cbuilder-base sys-syslog perl5db thread thread-queue'.split())}"
 do_package[vardeps] .= "${@' ' + d.getVar('WASM32_PERL_VARDEPS') if d.getVar('PN') == 'perl' else ''}"
 
 # No gcc for the target, so tests cannot compile there. elfutils' are about ELF files.
 RDEPENDS:python3-ptest:remove:wasm32 = "gcc gcc-symlinks g++ libgcc"
+# Python knows by the platform's name whether there are threads, and its tests wait for them otherwise.
+do_install:append:pn-python3:wasm32() {
+    f=${D}${libdir}/python${PYTHON_MAJMIN}/test/support/threading_helper.py
+    grep -q '^can_start_thread = ' $f || bbfatal "Python's threading_helper.py has changed"
+    sed -i 's/^can_start_thread = .*/can_start_thread = False/' $f
+    # The engine's own stack ends first in these, unseen by the program. Python skips them on WASI for that.
+    f=${D}${libdir}/python${PYTHON_MAJMIN}/test/support/__init__.py
+    grep -q '^    return unittest.skipIf(is_wasi, "Exhausts stack on WASI")' $f || bbfatal "Python's test/support has changed"
+    sed -i 's/skipIf(is_wasi, "Exhausts stack on WASI")/skipIf(True, "Exhausts stack in WebAssembly")/' $f
+}
+# One for each job.
+do_install_ptest:append:pn-python3:wasm32() {
+    sed -i 's/ -j 4//' ${D}${PTEST_PATH}/run-ptest
+}
 PTEST_ENABLED:pn-elfutils:wasm32 = "0"
 # Its demangler is looked for in libstdc++, which only gcc has, and versions of symbols are for a dynamic linker.
 EXTRA_OECONF:append:pn-elfutils:wasm32 = " --disable-demangler --disable-symbol-versioning"
@@ -106,3 +147,8 @@ EXTRA_OECONF:append:pn-elfutils:wasm32 = " --disable-demangler --disable-symbol-
 EXTRA_OECONF:append:pn-xz:wasm32 = " --disable-threads"
 CFLAGS:append:pn-xz:wasm32 = " -Dmythread_sigmask=sigprocmask"
 EXTRA_OEMAKE:append:pn-zstd:wasm32 = " HAVE_THREAD=0"
+
+# Its event loop would be a thread. There are none.
+EXTRA_OECONF:append:pn-tcl8:wasm32 = " --disable-threads"
+# A shared mapping of a file is not possible.
+EXTRA_OECONF:append:pn-gdbm:wasm32 = " --disable-memory-mapped-io"
