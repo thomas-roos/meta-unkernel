@@ -24,9 +24,10 @@ SRC_URI += "npmsw://${THISDIR}/files/npm-shrinkwrap.json;dev=1;destsuffix=unkern
 
 # The GL renderer (virgl.mjs, virgl.wasm: gl/wasm/build.sh, which needs
 # emscripten) and guest Vulkan's translator (kwvk-naga.wasm: vk/naga, which
-# needs cargo for wasm32) from the 0.3.0 release: gl/ and vk/ have not
-# changed since. Its unkernel.wasm only stands in for the kernel at build
-# time (do_deploy puts UNKERNEL_WEB_KERNEL's in its place).
+# needs cargo for wasm32) from the 0.3.0 release: vk/ has not changed
+# since, gl/ has one virglrenderer fix more (TXF swizzles, unkernel#372).
+# Its unkernel.wasm only stands in for the kernel at build time (do_deploy
+# puts UNKERNEL_WEB_KERNEL's in its place).
 UNKERNEL_RELEASE = "0.3.0-261211-8c60aa6"
 XTERM_VERSION = "5.5.0"
 XTERM_FIT_VERSION = "0.10.0"

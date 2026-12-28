@@ -215,9 +215,9 @@ downloads:
 
 | | gzipped |
 |---|---|
-| `unkernel-web/unkernel.wasm` | 719 kB |
-| `unkernel-image-tiny-unkernel.rootfs.cpio.gz` | 380 kB |
-| `unkernel-web/unkernel.mjs` | 99 kB |
+| `unkernel-web/unkernel.wasm` | 758 kB |
+| `unkernel-image-tiny-unkernel.rootfs.cpio.gz` | 379 kB |
+| `unkernel-web/unkernel.mjs` | 101 kB |
 | xterm.js | 70 kB |
 
 - The image is an initramfs: one static busybox (musl) and
@@ -263,7 +263,7 @@ The image must not contain kwbox or `/usr/lib/kw`; unkernel overlays its own.
 
 ## The kernel (`linux-unkernel`)
 
-Linux 7.3.8 from kernel.org with unkernel's arch/wasm series, from its git
+Linux 7.4 from kernel.org with unkernel's arch/wasm series, from its git
 tree at `UNKERNEL_SRCREV` (`unkernel-src.inc`, a commit on unkernel's main;
 `unkernel-web` builds the SDK from the same commit, since the kernel and the
 SDK must match), configured with upstream's `kw_defconfig`.

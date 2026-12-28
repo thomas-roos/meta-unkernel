@@ -11,19 +11,19 @@ LIC_FILES_CHKSUM = "file://COPYING;md5=6bc538ed5bd9a7fc9398086aedcd7e46"
 
 require unkernel-src.inc
 
-# unkernel's kernel/build.sh LINUX_BASE is the v7.3.8 tag; its arch/wasm
+# unkernel's kernel/build.sh LINUX_BASE is the v7.4 tag; its arch/wasm
 # series applies on top (unkernel_kernel_patches).
 SRC_URI += "\
     https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-${PV}.tar.xz;name=linux \
     ${BUSYBOX_STATIC_URL};name=busybox;unpack=0 \
     file://config \
 "
-SRC_URI[linux.sha256sum] = "92e118f37ec9971bb20f91144cc5907fac4af7899f60109681ce2462e0e22eec"
+SRC_URI[linux.sha256sum] = "59e4a4492710120c2bbbb4308a230137d40e5c3addfda656ef443153f02c5db6"
 # The base initramfs's busybox: guest/base/pins.sh at UNKERNEL_SRCREV (its
 # build finds it in vendor/downloads and fetches nothing).
-BUSYBOX_STATIC_APK = "busybox-static-1.37.0-r32.apk"
+BUSYBOX_STATIC_APK = "busybox-static-1.37.0-r35.apk"
 BUSYBOX_STATIC_URL = "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/${BUSYBOX_STATIC_APK}"
-SRC_URI[busybox.sha256sum] = "677be92640c267bb276d96701dbda9c771fcfea7a08a8b7b43d3b2c67e520834"
+SRC_URI[busybox.sha256sum] = "dccb891593802ade9f50584c5f88f1e7f3899e34bb13b4c5d9c56ee37441b0f8"
 
 S = "${UNPACKDIR}/linux-${PV}"
 B = "${WORKDIR}/build"
