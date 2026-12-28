@@ -1,0 +1,330 @@
+From: Thomas Roos <thomas@roosesweb.de>
+Date: Mon, 28 Dec 2026 12:00:00 +0100
+Subject: [PATCH] guest: let a WebAssembly program be the whole user space
+
+kwwasi: allow the calls that init, a shell, mount and login need, among
+them execve, which keeps the process id. A program that is started with a
+descriptor 3 keeps it once it has closed the "/" it finds there.
+
+initramfs: register the wasi format before the check of the image, so that
+an image whose /bin/sh is a WebAssembly module passes it. With C, as a
+set-user-ID module is as good as a set-user-ID program.
+
+Upstream-Status: Pending
+Signed-off-by: Thomas Roos <thomas@roosesweb.de>
+---
+ guest/base/initramfs/init       |   7 ++
+ guest/base/rootfs/usr/lib/kw/rc |   2 +-
+ guest/src/kwwasi.c              | 158 ++++++++++++++++++++++++++++++++++++++--
+ 3 files changed, 161 insertions(+), 6 deletions(-)
+
+diff --git a/guest/base/initramfs/init b/guest/base/initramfs/init
+index 8510b8d..aca4fe9 100755
+--- a/guest/base/initramfs/init
++++ b/guest/base/initramfs/init
+@@ -95,6 +95,13 @@ case $aslr in
+ esac
+ echo $aslr > /proc/sys/kernel/randomize_va_space
+ 
++# WebAssembly programs, before the check in 5.: a distro's /bin/sh and init
++# may be some. The path is the merged root's (kw/layer). /usr/lib/kw/rc does
++# this too, for a root that comes up in another way.
++d=/proc/sys/fs/binfmt_misc
++[ -d $d ] && mount -t binfmt_misc binfmt_misc $d 2>/dev/null &&
++	printf '%s\n' ':wasi:M::\x00asm\x01\x00\x00\x00::/usr/lib/kw/kwwasi:PC' > $d/register
++
+ # mib SIZE: SIZE (MiB, or N% of the memory) in MiB in $n; fails on anything else.
+ mib() {
+ 	n=$1
+diff --git a/guest/base/rootfs/usr/lib/kw/rc b/guest/base/rootfs/usr/lib/kw/rc
+index 31d8e86..7d471a0 100755
+--- a/guest/base/rootfs/usr/lib/kw/rc
++++ b/guest/base/rootfs/usr/lib/kw/rc
+@@ -53,7 +53,7 @@ echo '0 2147483647' > /proc/sys/net/ipv4/ping_group_range
+ d=/proc/sys/fs/binfmt_misc
+ if [ -d $d ] && { mountpoint -q $d || mount -t binfmt_misc binfmt_misc $d 2>/dev/null; } &&
+ 	[ -x /usr/lib/kw/kwwasi ] && [ ! -e $d/wasi ]; then
+-	printf '%s\n' ':wasi:M::\x00asm\x01\x00\x00\x00::/usr/lib/kw/kwwasi:P' > $d/register
++	printf '%s\n' ':wasi:M::\x00asm\x01\x00\x00\x00::/usr/lib/kw/kwwasi:PC' > $d/register
+ fi
+ dev() {
+ 	g=$1 m=$2
+diff --git a/guest/src/kwwasi.c b/guest/src/kwwasi.c
+index 66cfbf6..022a2bf 100644
+--- a/guest/src/kwwasi.c
++++ b/guest/src/kwwasi.c
+@@ -106,11 +106,14 @@
+  *   and how much the kernel reads or writes there: a call nobody described
+  *   could write past its buffer into this process's heap, and the program
+  *   would hang or fail later, somewhere else. Not on the list: what would
+- *   act on this process instead of the program (fork, clone, execve, exit,
+- *   mmap, brk, rt_sigaction, prctl, seccomp, setrlimit, and set*id, which
+- *   as a bare system call changes one thread), and what WASI has (read,
++ *   act on this process instead of the program (fork, clone, exit, mmap,
++ *   brk, rt_sigaction, prctl, seccomp, setrlimit), and what WASI has (read,
+  *   write, lseek...: a descriptor works in both). An ioctl or fcntl is
+  *   listed by its command.
++ * - execve replaces this process, and so the program: its pid, parent and
++ *   descriptors stay, the connection to the host closes, and the host ends
++ *   the program there. Its argv and envp cross as their strings, one after
++ *   the other. set*id and setgroups are libc's, for every thread.
+  * - An argument is a number, or a buffer that the kernel reads (in),
+  *   writes (out) or both. NULL is the number 0, or with a length, a NULL
+  *   buffer of that size, which the call gets as Linux's would (EFAULT, or
+@@ -281,6 +284,7 @@
+ #include <dirent.h>
+ #include <errno.h>
+ #include <fcntl.h>
++#include <grp.h>
+ #include <netinet/in.h>
+ #include <poll.h>
+ #include <pthread.h>
+@@ -293,6 +297,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/auxv.h>
+ #include <sys/epoll.h>
+ #include <sys/eventfd.h>
+ #include <sys/file.h>
+@@ -1164,6 +1169,8 @@ static int resolve(int dirfd, const char *path, int creating)
+ }
+ 
+ static int spawn_thread(uint32_t arg, int *tid);
++/* The descriptor 3 that this process inherited, if any: the program has it once it closes its "/" there (SYS_close). */
++static int under_root = -1;
+ static int high(int fd, int at);
+ 
+ /*
+@@ -1234,9 +1241,18 @@ static const struct syscall_rule {
+ 	{ SYS_getrusage, 2, 0, ANY, { I, OUT(144) } },
+ 	{ SYS_prlimit64, 4, 0, ANY, { I, I, NUL, OUT(16) } }, /* reads only: this process needs its own limits */
+ 	{ SYS_times, 1, 0, ANY, { OUT(32) } },
++	{ SYS_setgroups, 2, 0, ANY, { I, INN(0, 4) } },
++	{ SYS_setgid, 1, 0, ANY, { I } },
++	{ SYS_setuid, 1, 0, ANY, { I } },
++	{ SYS_setregid, 2, 0, ANY, { I, I } },
++	{ SYS_setreuid, 2, 0, ANY, { I, I } },
++	{ SYS_setresgid, 3, 0, ANY, { I, I, I } },
++	{ SYS_setresuid, 3, 0, ANY, { I, I, I } },
++	{ SYS_execve, 3, 0, ANY, { S, INANY, INANY } }, /* argv, envp: strings (do_execve()) */
+ 	{ SYS_getcwd, 2, 1, ANY, { OUTN(1, 1), I } },
+ 	{ SYS_chdir, 1, 0, ANY, { S } },
+ 	{ SYS_fchdir, 1, 0, ANY, { F } },
++	{ SYS_chroot, 1, 0, ANY, { S } },
+ 	/* Others. */
+ 	{ SYS_kill, 2, 0, ANY, { I, I } },
+ 	{ SYS_wait4, 4, 0, ANY, { I, OUT(4), I, OUT(144) } },
+@@ -1245,6 +1261,16 @@ static const struct syscall_rule {
+ 	/* The system. */
+ 	{ SYS_uname, 1, 0, ANY, { OUT(390) } },
+ 	{ SYS_sysinfo, 1, 0, ANY, { OUT(112) } },
++	{ SYS_sethostname, 2, 0, ANY, { INN(1, 1), I } },
++	{ SYS_clock_settime, 2, 0, ANY, { I, IN(16) } },
++	{ SYS_syslog, 3, 1, ANY, { I, OUTN(2, 1), I } },
++	{ SYS_mount, 5, 0, ANY, { S, S, S, I, S } }, /* NULL: also for a source, type or data that is not there */
++	{ SYS_umount2, 2, 0, ANY, { S, I } },
++	{ SYS_pivot_root, 2, 0, ANY, { S, S } },
++	{ SYS_swapon, 2, 0, ANY, { S, I } },
++	{ SYS_swapoff, 1, 0, ANY, { S } },
++	{ SYS_sync, 0, 0, ANY, { I } },
++	{ SYS_reboot, 4, 0, ANY, { I, I, I, NUL } },
+ 	{ SYS_sched_getaffinity, 3, 1, ANY, { I, I, OUTN(1, 1) } },
+ 	/* Descriptors. */
+ 	{ SYS_close, 1, 0, ANY, { F } },
+@@ -1286,11 +1312,33 @@ static const struct syscall_rule {
+ 	{ SYS_ioctl, 3, 0, TIOCGPGRP, { F, I, OUT(4) } },
+ 	{ SYS_ioctl, 3, 0, TIOCSPGRP, { F, I, IN(4) } },
+ 	{ SYS_ioctl, 3, 0, TIOCSCTTY, { F, I, I } },
++	{ SYS_ioctl, 3, 0, TIOCNOTTY, { F, I, I } },
++	{ SYS_ioctl, 3, 0, TIOCCONS, { F, I, I } },
+ 	{ SYS_ioctl, 3, 0, TIOCGPTN, { F, I, OUT(4) } },
+ 	{ SYS_ioctl, 3, 0, TIOCSPTLCK, { F, I, IN(4) } },
+ 	{ SYS_ioctl, 3, 0, FIONREAD, { F, I, OUT(4) } },
+ 	{ SYS_ioctl, 3, 0, FIONBIO, { F, I, IN(4) } },
+ 	{ SYS_ioctl, 3, 0, SIOCGIFINDEX, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCGIFFLAGS, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCSIFFLAGS, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCGIFADDR, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCSIFADDR, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCGIFDSTADDR, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCSIFDSTADDR, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCGIFBRDADDR, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCSIFBRDADDR, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCGIFNETMASK, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCSIFNETMASK, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCGIFMETRIC, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCSIFMETRIC, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCGIFMTU, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCSIFMTU, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCGIFHWADDR, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCSIFHWADDR, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCGIFTXQLEN, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCSIFTXQLEN, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCGIFNAME, { F, I, INOUT(40) } },
++	{ SYS_ioctl, 3, 0, SIOCSIFNAME, { F, I, INOUT(40) } },
+ 	/* Files, where WASI has no call or says less (st_mode, modes, a FIFO, the cwd). */
+ 	{ SYS_openat, 4, 0, ANY, { F, S, I, I } },
+ 	{ SYS_fstat, 2, 0, ANY, { F, OUT(128) } },
+@@ -1305,6 +1353,22 @@ static const struct syscall_rule {
+ 	{ SYS_fchown, 3, 0, ANY, { F, I, I } },
+ 	{ SYS_fchownat, 5, 0, ANY, { F, S, I, I, I } },
+ 	{ SYS_mknodat, 4, 0, ANY, { F, S, I, I } },
++	/* These WASI has too, but only below a preopened directory. A libc whose paths are Linux's needs them so. */
++	{ SYS_mkdirat, 3, 0, ANY, { F, S, I } },
++	{ SYS_unlinkat, 3, 0, ANY, { F, S, I } },
++	{ SYS_symlinkat, 3, 0, ANY, { S, F, S } },
++	{ SYS_linkat, 5, 0, ANY, { F, S, F, S, I } },
++	{ SYS_renameat, 4, 0, ANY, { F, S, F, S } },
++	{ SYS_renameat2, 5, 0, ANY, { F, S, F, S, I } },
++	{ SYS_readlinkat, 4, 1, ANY, { F, S, OUTN(3, 1), I } },
++	{ SYS_getdents64, 3, 1, ANY, { F, OUTN(2, 1), I } },
++	{ SYS_utimensat, 4, 0, ANY, { F, S, IN(32), I } },
++	{ SYS_truncate, 2, 0, ANY, { S, I } },
++	{ SYS_ftruncate, 2, 0, ANY, { F, I } },
++	{ SYS_fallocate, 4, 0, ANY, { F, I, I, I } },
++	{ SYS_fsync, 1, 0, ANY, { F } },
++	{ SYS_fdatasync, 1, 0, ANY, { F } },
++	{ SYS_syncfs, 1, 0, ANY, { F } },
+ 	{ SYS_inotify_init1, 1, 0, ANY, { I } },
+ 	{ SYS_inotify_add_watch, 3, 0, ANY, { F, S, I } },
+ 	{ SYS_inotify_rm_watch, 2, 0, ANY, { F, I } },
+@@ -1454,6 +1518,37 @@ static long do_connect(int fd, const void *addr, socklen_t n)
+ 	return -err;
+ }
+ 
++/* The strings in `p`, one after the other, as a vector ending with NULL. */
++static char **strings(uint8_t *p, uint32_t len)
++{
++	uint32_t n = 0;
++	char **v;
++
++	if (len && p[len - 1])
++		return errno = EFAULT, NULL;
++	for (uint32_t i = 0; i < len; i++)
++		n += !p[i];
++	v = calloc(n + 1, sizeof(*v));
++	for (uint32_t i = 0; v && i < n; i++) {
++		v[i] = (char *)p;
++		p += strlen(v[i]) + 1;
++	}
++	return v;
++}
++
++/* execve(): returns only an error. */
++static long do_execve(const char *path, uint8_t **p, const uint32_t *len)
++{
++	char **argv = strings(p[1], len[1]), **envp = argv ? strings(p[2], len[2]) : NULL;
++
++	if (envp)
++		execve(path, argv, envp);
++	int e = errno;
++	free(argv);
++	free(envp);
++	return -e;
++}
++
+ /*
+  * wait4() that waits in wait_fds(): a child's end writes sig_ev (SIGCHLD),
+  * which the program's own thread watches; others look again every 20 ms.
+@@ -1776,6 +1871,32 @@ static int do_syscall(struct req *r, struct buf *out)
+ 		free(pf);
+ 		break;
+ 	}
++	case SYS_execve:
++		if (!p[0] || !p[1] || !p[2])
++			return EFAULT;
++		ret = do_execve((char *)p[0], p, len);
++		break;
++	case SYS_setgroups:
++		ret = raw(setgroups(v[0], (gid_t *)p[1]));
++		break;
++	case SYS_setgid:
++		ret = raw(setgid(v[0]));
++		break;
++	case SYS_setuid:
++		ret = raw(setuid(v[0]));
++		break;
++	case SYS_setregid:
++		ret = raw(setregid(v[0], v[1]));
++		break;
++	case SYS_setreuid:
++		ret = raw(setreuid(v[0], v[1]));
++		break;
++	case SYS_setresgid:
++		ret = raw(setresgid(v[0], v[1], v[2]));
++		break;
++	case SYS_setresuid:
++		ret = raw(setresuid(v[0], v[1], v[2]));
++		break;
+ 	case SYS_epoll_pwait:
+ 		ret = do_epoll_pwait(fd, p[1], (int)v[2], (int)v[3]);
+ 		break;
+@@ -1853,6 +1974,13 @@ static int do_syscall(struct req *r, struct buf *out)
+ 	default:
+ 		ret = raw(syscall(nr, v[0], v[1], v[2], v[3], v[4], v[5]));
+ 	}
++	if (nr == SYS_close && fd == 3 && under_root >= 0) {
++		dup2(under_root, 3);
++		if (under_root < OWN_MAX)
++			own[under_root] = 0;
++		close(under_root);
++		under_root = -1;
++	}
+ 	if (nr == SYS_close || nr == SYS_dup3)
+ 		forget_kind((int)v[nr == SYS_dup3]);
+ 	if (ret < 0)
+@@ -2126,6 +2254,16 @@ static void extend(void)
+ 
+ 	sig_ev = high(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), 540);
+ 	own[sig_ev] = 1;
++	/*
++	 * An init's "umount -a" would take away binfmt_misc, and with it the
++	 * format that its later fork()s start with, as the one to power off.
++	 */
++	if (getpid() == 1) {
++		int fd = open("/proc/sys/fs/binfmt_misc/status", O_RDONLY | O_CLOEXEC);
++
++		if (fd >= 0)
++			own[high(fd, 560)] = 1;
++	}
+ 	extended = 1;
+ 	virt_fd = -1;
+ 	if (dup3(root_fd, 3, O_CLOEXEC) < 0)
+@@ -2577,6 +2715,7 @@ static int high(int fd, int at)
+ /* Descriptor 3, the program's "/", and how its paths are resolved (the top, resolve()). */
+ static void preopen(void)
+ {
++	int inherited = fcntl(3, F_DUPFD_CLOEXEC, 610);
+ 	const char *mode = getenv("KWWASI_CWD");
+ 	struct stat c, r;
+ 	char cwd[4096];
+@@ -2604,6 +2743,11 @@ static void preopen(void)
+ 	if (dup3(fd, 3, O_CLOEXEC) < 0)
+ 		die("dup3");
+ 	close(fd);
++	if (inherited >= 0) {
++		if (inherited < OWN_MAX)
++			own[inherited] = 1;
++		under_root = inherited;
++	}
+ }
+ 
+ /* A listening TCP socket for "ADDR:PORT" (KWWASI_TCPLISTEN, the top); -1 with errno (EINVAL: not ADDR:PORT). */
+@@ -2853,10 +2997,14 @@ int main(int argc, char **argv)
+ 	char cwd[4096];
+ 
+ 	if (argc < 3) {
+-		fprintf(stderr, "usage: kwwasi PATH ARGV0 [ARG...] (run by binfmt_misc with flag P)\n");
++		fprintf(stderr, "usage: kwwasi PATH ARGV0 [ARG...] (run by binfmt_misc with flags PC)\n");
+ 		return 2;
+ 	}
+-	fd = open(argv[1], O_RDONLY | O_CLOEXEC);
++	/* binfmt_misc's flag C comes with the module open, else the program would inherit that. */
++	errno = 0;
++	fd = getauxval(AT_EXECFD);
++	if (errno)
++		fd = open(argv[1], O_RDONLY | O_CLOEXEC);
+ 	if (fd < 0 || fstat(fd, &st) < 0)
+ 		die(argv[1]);
+ 	mod_fd = high(fd, 530);

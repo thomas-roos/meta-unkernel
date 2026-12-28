@@ -6,3 +6,9 @@ UNKERNEL_SRCREV = "9778918b710f532ae86d45bea5eb0da45ffb9049"
 SRC_URI += "git://github.com/pithings/unkernel;protocol=https;branch=main;name=unkernel;destsuffix=unkernel"
 SRCREV_unkernel = "${UNKERNEL_SRCREV}"
 UNKERNEL_SRC = "${UNPACKDIR}/unkernel"
+
+# For a user space in WebAssembly (DISTRO unkernel-wasm): the guest's part, and
+# the host's (the web page's).
+FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
+SRC_URI += "file://0001-guest-let-a-WebAssembly-program-be-the-whole-user-sp.patch;patchdir=${UNKERNEL_SRC} \
+            file://0002-js-wasi-keep-the-worker-of-a-program-that-called-exe.patch;patchdir=${UNKERNEL_SRC}"

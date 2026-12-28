@@ -1,0 +1,122 @@
+From: Thomas Roos <thomas@roosesweb.de>
+Date: Mon, 28 Dec 2026 12:00:00 +0100
+Subject: [PATCH] js: wasi: keep the worker of a program that called execve()
+
+When kwwasi goes away while its program waits for a reply, as after a
+successful execve() or a kill, the host terminated the program's worker.
+The next program then had to start a new one: 29 ms for each command of a
+shell that is a WebAssembly program itself. Answer the wait with an empty
+reply, which ends the program as proc_exit() does, and give the worker back
+to the pool: 5 ms.
+
+Upstream-Status: Pending
+Signed-off-by: Thomas Roos <thomas@roosesweb.de>
+---
+ js/core/wasi-exec.ts    | 41 ++++++++++++++++++++++++++++++++++-------
+ js/core/wasi-program.ts |  4 +++-
+ 2 files changed, 37 insertions(+), 8 deletions(-)
+
+diff --git a/js/core/wasi-exec.ts b/js/core/wasi-exec.ts
+index c154ba8..15d3efd 100644
+--- a/js/core/wasi-exec.ts
++++ b/js/core/wasi-exec.ts
+@@ -869,6 +869,22 @@ class Link {
+ 	watch(): void {
+ 		this.#next = this.#head();
+ 	}
++	/** The request (CH_REQ) that the channel's worker waits in, or 0. */
++	#owed = 0;
++	/**
++	 * After stop(): let the worker go that waits for a reply which does not
++	 * come any more, as kwwasi called execve() or was killed. An empty reply
++	 * ends its program as proc_exit() does ("exit" follows). False: it does
++	 * not wait, or cannot be told.
++	 */
++	dismiss(): boolean {
++		const ctl = this.#ctl;
++		if (!ctl || !this.#owed) return false;
++		Atomics.store(ctl, CH_LEN, 0);
++		Atomics.store(ctl, CH_REP, this.#owed);
++		Atomics.notify(ctl, CH_REP);
++		return true;
++	}
+ 	/** How many of this thread's thread-spawns returned a tid (CH_SPAWNED). */
+ 	spawned(): number {
+ 		return this.#ctl ? Atomics.load(this.#ctl, CH_SPAWNED) : 0;
+@@ -904,12 +920,13 @@ class Link {
+ 		const serve = async () => {
+ 			let seen = 0;
+ 			for (;;) {
++				this.#owed = 0;
+ 				const w = Atomics.waitAsync(ctl, CH_REQ, seen);
+ 				if (w.async) await w.value;
+ 				if (this.stopped) return;
+ 				const seq = Atomics.load(ctl, CH_REQ);
+ 				if (seq === seen) continue;
+-				seen = seq;
++				this.#owed = seen = seq;
+ 				const len = Atomics.load(ctl, CH_LEN);
+ 				let n: number;
+ 				if (this.cpu && len === 8 && op[0] === H_CPU) {
+@@ -1097,8 +1114,8 @@ class Program {
+ 		};
+ 		void link.conn.closed.then(() => {
+ 			if (this.ended || part.done) return;
+-			ctx.log(`[wasi] ${this.name}: kwwasi went away; worker${this.#parts.size > 1 ? "s" : ""} terminated`);
+-			this.end();
++			const n = this.end();
++			if (n) ctx.log(`[wasi] ${this.name}: kwwasi went away; worker${n > 1 ? "s" : ""} terminated`);
+ 		});
+ 		const { module, memory: mem } = this.#compiled;
+ 		const start: Extract<WasiToProgram, { t: "start" }> = { t: "start", module, name: this.name, ...this.#start, channel, thread, cpu: this.#cpu };
+@@ -1158,10 +1175,13 @@ class Program {
+ 	/**
+ 	 * The program has ended: `status` is sent as EXIT (none when kwwasi went
+ 	 * away); `by`: the worker whose thread ended by itself, kept for the next
+-	 * program. Every other worker is terminated, wherever it is.
++	 * program, as is the only one of a program whose kwwasi went away while it
++	 * waited for it (Link.dismiss()). Every other worker is terminated,
++	 * wherever it is; how many is returned.
+ 	 */
+-	end(status?: { code: number; msg: string }, by?: ProgramWorker): void {
+-		if (this.ended) return;
++	end(status?: { code: number; msg: string }, by?: ProgramWorker): number {
++		if (this.ended) return 0;
++		let terminated = 0;
+ 		this.ended = true;
+ 		const ctx = this.#ctx;
+ 		ctx.programs.delete(this.#token);
+@@ -1173,10 +1193,17 @@ class Program {
+ 				part.link.closeWrite();
+ 				ctx.stats.threads--;
+ 			}
+-			ctx.pool.release(part.worker, part.worker === by);
++			const { worker } = part;
++			if (!status && this.#parts.size === 1 && worker.alive && part.link.dismiss()) {
++				worker.on = { message: (m) => m.t === "exit" && ctx.pool.release(worker, true), gone: () => {} };
++				continue;
++			}
++			if (worker !== by) terminated++;
++			ctx.pool.release(worker, worker === by);
+ 		}
+ 		this.#parts.clear();
+ 		this.#held.clear();
++		return terminated;
+ 	}
+ }
+ 
+diff --git a/js/core/wasi-program.ts b/js/core/wasi-program.ts
+index a0be26c..4f8d771 100644
+--- a/js/core/wasi-program.ts
++++ b/js/core/wasi-program.ts
+@@ -744,7 +744,9 @@ class Program {
+ 			for (let rep; (rep = Atomics.load(ctl, CH_REP)) !== seq;) Atomics.wait(ctl, CH_REP, rep);
+ 			this.#waitEnd();
+ 		}
+-		return toReply(new Uint8Array(ch, CH_DATA, Atomics.load(ctl, CH_LEN)));
++		const len = Atomics.load(ctl, CH_LEN);
++		if (!len) throw new ProcExit(0); // no more kwwasi, so nobody sees the code (Link.dismiss())
++		return toReply(new Uint8Array(ch, CH_DATA, len));
+ 	}
+ 	/** Sleep `ms` (poll_oneoff with only clocks). */
+ 	#sleep(ms: number): Maybe<void> {
