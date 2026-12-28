@@ -254,6 +254,7 @@ async function boot() {
     ...(form.gpu.checked ? { gl: true, gpu: true } : {}),
     distro: published ? { kind: "http", url, ignoreValidator: true } : image,
     disks: [data],
+    shm: true, // system calls of wasm programs through shared memory
     cpus,
     ...(cpus > 1 ? { worker: true } : {}),
     ...(net ? { net } : {}),
@@ -270,7 +271,7 @@ async function boot() {
     },
   });
   // Run the guest's wasm32-wasi programs on this browser's engine (try: wasi-hello).
-  serveWasiPrograms(vm.vsock);
+  serveWasiPrograms(vm.vsock, { shm: vm.shm });
   status.textContent = `Booting on ${cpus} CPU${cpus > 1 ? "s" : ""}` +
     (persist ? ", changes kept in this browser" : ", changes in memory only") +
     (folder ? `, ${folder.name} at ${form.mnt.value}` : "") + "...";

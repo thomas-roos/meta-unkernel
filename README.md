@@ -249,9 +249,12 @@ How it works:
 - `fork()` and `setjmp()`: Binaryen's Asyncify unwinds the stack into memory;
   the child is a new instance of the program that gets the parent's memory
   through a pipe.
-- Two patches for unkernel (`recipes-kernel/linux-unkernel/files`): more
+- Three patches for unkernel (`recipes-kernel/linux-unkernel/files`): more
   allowed system calls for kwwasi, `execve()` among them, and the host keeps a
-  program's worker after an `execve()`.
+  program's worker after an `execve()`. The third passes a program's system
+  calls through memory that kwwasi and its worker share (`/dev/kwshm`, `shm` in
+  the page): about 2 µs a call and not 25. It needs 2 CPUs or more, starts
+  after a program's 16th call and takes up to 128 kB at a time.
 
 Limits:
 
@@ -286,6 +289,8 @@ Speed, the same image with busybox for aarch64 (musl too) and for wasm
 
 So computing is faster, and what makes many system calls or processes is
 slower: each system call is a round trip between the guest and the host.
+The table is from before system calls went through shared memory. With it, 64 MB
+into a pipe take a quarter of the time; the processes' times stay.
 
 ### Doom
 

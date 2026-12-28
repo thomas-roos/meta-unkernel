@@ -11,4 +11,5 @@ UNKERNEL_SRC = "${UNPACKDIR}/unkernel"
 # the host's (the web page's).
 FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
 SRC_URI += "file://0001-guest-let-a-WebAssembly-program-be-the-whole-user-sp.patch;patchdir=${UNKERNEL_SRC} \
-            file://0002-js-wasi-keep-the-worker-of-a-program-that-called-exe.patch;patchdir=${UNKERNEL_SRC}"
+            file://0002-js-wasi-keep-the-worker-of-a-program-that-called-exe.patch;patchdir=${UNKERNEL_SRC} \
+            file://0003-wasi-requests-through-shared-memory.patch;patchdir=${UNKERNEL_SRC}"

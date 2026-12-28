@@ -1,0 +1,634 @@
+From: Thomas Roos <thomas@roosesweb.de>
+Date: Mon, 28 Dec 2026 15:00:00 +0100
+Subject: [PATCH] wasi: requests through memory that kwwasi and the program's
+ worker share
+
+A system call of a WebAssembly program took about 25 us: the request goes from
+the program's worker to the page's thread, over vsock to the kernel's thread
+and to kwwasi, and the reply the same way back. While kwwasi and the worker
+both watch, let them talk through a page that kwwasi exports with kwshm: about
+2 us. Whoever stops watching says so, and the connection is used as before.
+The WebAssembly program itself gets no access to that memory.
+
+Upstream-Status: Pending
+Signed-off-by: Thomas Roos <thomas@roosesweb.de>
+---
+ guest/src/kwwasi.c      | 128 ++++++++++++++++++++++++++++++++++++++++++++++--
+ js/cli.ts               |   4 +-
+ js/core/shm.ts          |  45 +++++++++++++++++
+ js/core/wasi-exec.ts    |  56 +++++++++++++++++----
+ js/core/wasi-program.ts |  82 +++++++++++++++++++++++++++++--
+ js/core/worker-host.ts  |   1 +
+ 6 files changed, 297 insertions(+), 19 deletions(-)
+
+diff --git a/guest/src/kwwasi.c b/guest/src/kwwasi.c
+index 725cd08..5203a76 100644
+--- a/guest/src/kwwasi.c
++++ b/guest/src/kwwasi.c
+@@ -288,6 +288,7 @@
+ #include <netinet/in.h>
+ #include <poll.h>
+ #include <pthread.h>
++#include <sched.h>
+ #include <semaphore.h>
+ #include <signal.h>
+ #include <spawn.h>
+@@ -303,6 +304,7 @@
+ #include <sys/file.h>
+ #include <linux/input.h>
+ #include <sys/ioctl.h>
++#include <sys/mman.h>
+ #include <sys/socket.h>
+ #include <sys/stat.h>
+ #include <sys/statfs.h>
+@@ -316,7 +318,7 @@
+ #include "kwconnect.h"
+ 
+ #define KWWASI_PORT 1021
+-#define KWWASI_VERSION 5
++#define KWWASI_VERSION 6
+ #define MAX_FRAME (64u << 20)
+ #define CHUNK (256u << 10)
+ #define SETTLE_NS 2000000000ull
+@@ -347,6 +349,7 @@ enum {
+ 	OP_THREAD = 7,
+ 	OP_EXTEND = 8,
+ 	EV_SIGNAL = 9,
++	OP_RING = 10, /* from the host: it can use a page of this process (ring_open()); to it: that page's kwshm id (u32) */
+ 	R_READ = 16,      /* u32 fd, u32 len -> bytes */
+ 	R_PREAD = 17,     /* u32 fd, u32 len, u64 off -> bytes */
+ 	R_WRITE = 18,     /* u32 fd, bytes -> u32 n */
+@@ -426,6 +429,8 @@ static _Atomic int threaded, sig_on;
+ static _Atomic uint64_t sig_caught, sig_pending;
+ /* Those of sig_pending that have ended no call yet: the next that would wait is EINTR (wait_fds()). */
+ static _Atomic uint64_t sig_new;
++/* One came that the host was not told of (EV_SIGNAL). */
++static _Atomic int sig_untold;
+ /* An eventfd that on_signal() writes: a poll() that includes it misses no signal. */
+ static int sig_ev = -1;
+ /* The eventfd behind R_SIGFD's descriptors, once there is one: readable while sig_pending is not 0. */
+@@ -639,6 +644,7 @@ static void on_signal(int sig)
+ 	if (sig_caught & bit) {
+ 		sig_pending |= bit;
+ 		sig_new |= bit;
++		sig_untold = 1;
+ 		if (sig_fd >= 0)
+ 			(void)!write(sig_fd, &one, sizeof(one));
+ 	}
+@@ -670,6 +676,7 @@ static void announce(void)
+ 	uint64_t n;
+ 
+ 	(void)!read(sig_ev, &n, sizeof(n));
++	sig_untold = 0;
+ 	if (sig_pending)
+ 		send_all((uint32_t[2]){ EV_SIGNAL, 0 }, HDR);
+ }
+@@ -2881,16 +2888,119 @@ static void module_asked(const uint8_t *payload, uint32_t len)
+ 	mod_fd = -1;
+ }
+ 
++/*
++ * The ring: requests and replies in memory that the program's worker on the
++ * host reaches itself (kwshm), instead of the connection, whose every message
++ * wakes three threads. It is for the program's own thread, and only while both
++ * sides watch it: after a reply this process looks at `req` for RING_SPIN_NS
++ * before it waits for the connection, and the worker looks at `rep` for a
++ * while before it has the reply sent over the connection. Whoever stops looking
++ * says so with a compare and swap, so no request or reply is missed.
++ * Requests and replies longer than RING_DATA go over the connection.
++ */
++#define RING_HEAD 64
++#define RING_DATA (128u << 10)
++#define RING_AFTER 16 /* requests before a program gets one */
++#define RING_SPIN_NS 50000
++enum { REQ_ASLEEP, REQ_WATCHED, REQ_POSTED, REQ_TAKEN };
++enum { REP_WATCHED, REP_READY, REP_ASLEEP, REP_SENT };
++struct ring {
++	_Atomic uint32_t req, rep;
++	uint32_t req_len, rep_len;
++};
++static struct ring *ring;
++static int ring_offered;
++
++/* From the kernel's include/uapi/linux/kwshm.h. */
++struct kwshm_export {
++	int32_t fd;
++	uint32_t flags;
++	uint64_t offset, length, size;
++	uint32_t id, pages;
++};
++#define KWSHM_IOC_EXPORT _IOWR(0xBB, 0x00, struct kwshm_export)
++
++/* Without /dev/kwshm, or when anything fails, the connection does it all. */
++static void ring_open(void)
++{
++	struct kwshm_export e = { .length = RING_HEAD + RING_DATA };
++	int dev = open("/dev/kwshm", O_RDWR | O_CLOEXEC);
++	void *p = MAP_FAILED;
++
++	ring_offered = 0;
++	if (dev < 0)
++		return;
++	e.length = (e.length + 4095) & ~4095ull;
++	e.fd = memfd_create("kwwasi", MFD_CLOEXEC);
++	if (e.fd >= 0 && !ftruncate(e.fd, e.length))
++		p = mmap(NULL, e.length, PROT_READ | PROT_WRITE, MAP_SHARED, e.fd, 0);
++	if (p == MAP_FAILED || ioctl(dev, KWSHM_IOC_EXPORT, &e)) {
++		if (p != MAP_FAILED)
++			munmap(p, e.length);
++		close(dev);
++	} else {
++		ring = p;
++		own[high(dev, 540)] = 1; /* the export lives as long as this is open */
++		send_all((uint32_t[3]){ OP_RING, 4, e.id }, HDR + 4);
++	}
++	if (e.fd >= 0)
++		close(e.fd);
++}
++
++/* The next request from the ring (as recv_frame()), or NULL: take it from the connection. */
++static uint8_t *ring_take(uint32_t h[2])
++{
++	uint32_t was = REQ_WATCHED;
++	int64_t end;
++
++	if (!ring || rx_pending())
++		return NULL;
++	atomic_store(&ring->req, REQ_WATCHED);
++	end = mono_ns() + RING_SPIN_NS;
++	while (atomic_load(&ring->req) != REQ_POSTED) {
++		if ((sig_on && sig_new) || mono_ns() > end) {
++			if (atomic_compare_exchange_strong(&ring->req, &was, REQ_ASLEEP))
++				return NULL;
++			break;
++		}
++		sched_yield();
++	}
++	atomic_store(&ring->req, REQ_TAKEN);
++	memcpy(h, (uint8_t *)ring + RING_HEAD, HDR);
++	if (ring->req_len > RING_DATA || ring->req_len < HDR || h[1] != ring->req_len - HDR)
++		lost(EPROTO);
++	return (uint8_t *)ring + RING_HEAD + HDR;
++}
++
++/* The reply to a request from the ring. False: send it over the connection. */
++static int ring_reply(struct buf *out)
++{
++	uint32_t was = REP_WATCHED;
++
++	/* A signal that came during the call is told first, over the connection, so that the program sees it when the call returns. */
++	if (out->len - HDR > RING_DATA || sig_untold) {
++		atomic_store(&ring->rep, REP_SENT);
++		return 0;
++	}
++	memcpy((uint8_t *)ring + RING_HEAD, out->p + HDR, out->len - HDR);
++	ring->rep_len = out->len - HDR;
++	return atomic_compare_exchange_strong(&ring->rep, &was, REP_READY);
++}
++
+ /* Serve this thread's connection: requests until EXIT, or for a wasm thread's, until it ends (lost()). */
+ static _Noreturn void serve_requests(void)
+ {
+ 	struct buf out = { 0 }; /* kept from one reply to the next, as rx (btrim()) */
++	int served = 0;
+ 
+ 	for (;;) {
+ 		uint32_t h[2];
+-		uint8_t *payload = recv_frame(h);
++		uint8_t *payload = thread_conn ? NULL : ring_take(h);
+ 		struct req r;
+-		int e;
++		int e, ringed = !!payload;
++
++		if (!payload)
++			payload = recv_frame(h);
+ 
+ 		if (h[0] == OP_EXIT)
+ 			host_exit(payload, h[1]);
+@@ -2902,6 +3012,10 @@ static _Noreturn void serve_requests(void)
+ 			extend();
+ 			continue;
+ 		}
++		if (h[0] == OP_RING && !thread_conn) {
++			ring_offered = 1;
++			continue;
++		}
+ 		r = (struct req){ payload, payload + h[1], 0 };
+ 		bframe(&out);
+ 		bu32(&out, 0);
+@@ -2909,8 +3023,14 @@ static _Noreturn void serve_requests(void)
+ 		if (e)
+ 			out.len = HDR + 4; /* the errno alone */
+ 		memcpy(out.p + HDR, &e, 4);
+-		if (!host_spoke)
++		/* Before the reply: the host takes it on its way to that. */
++		if (ring_offered && ++served > RING_AFTER)
++			ring_open();
++		if (!host_spoke && !(ringed && ring_reply(&out))) {
++			if (!thread_conn && sig_untold)
++				announce();
+ 			send_frame(OP_REPLY, &out);
++		}
+ 		host_spoke = 0;
+ 		btrim(&out);
+ 	}
+diff --git a/js/cli.ts b/js/cli.ts
+index f15c309..10844f7 100644
+--- a/js/cli.ts
++++ b/js/cli.ts
+@@ -794,7 +794,7 @@ try {
+ 		soundIn: soundIn.option,
+ 		camera: camera.option,
+ 		vsock: !flag("no-vsock"),
+-		shm: flag("shm"),
++		shm: flag("shm") || flag("wasi"),
+ 		serial: flag("serial") ? { attach: [new FakeSerialBackend()] } : undefined,
+ 		bluetooth: flag("bluetooth") ? { attach: new VirtualLeController({ central: new FakeGattCentral([fakeDemoPeripheral()]), address: "02:6B:77:62:74:01", label: "Fake Bluetooth" }) } : undefined,
+ 		usb: flag("usb") ? { attach: [new FakeUsbBackend()] } : undefined,
+@@ -813,7 +813,7 @@ try {
+ 		: await createKernelOn(cliPlatform, { ...common, disks, net: net ?? netSpec });
+ 	if (worker) log(`[host] kernel worker: input and frames by ${vm.transport === "shared" ? "shared memory" : "messages"}`);
+ 	if (vm.distro) log(`[host] distro: ${/^https?:/.test(vm.distro.name) ? vm.distro.name : rel(vm.distro.name)} is /dev/wda (${vm.distro.fs}, label ${vm.distro.label}, ${(vm.distro.size / 1048576).toFixed(1)} MiB, read-only)`);
+-	if (flag("wasi")) serveWasiPrograms(vm.vsock!, { log });
++	if (flag("wasi")) serveWasiPrograms(vm.vsock!, { log, shm: vm.shm });
+ 	vmReady(vm);
+ } catch (e) {
+ 	process.stderr.write(`[host] boot failed: ${(e as Error).stack ?? e}\n`);
+diff --git a/js/core/shm.ts b/js/core/shm.ts
+index ba653a4..36dcc57 100644
+--- a/js/core/shm.ts
++++ b/js/core/shm.ts
+@@ -562,6 +562,44 @@ export class ShmShareServer {
+ 	}
+ }
+ 
++/** Another thread's access to one export, as ShmInPlace has it: `f` runs while the pages are held, unless they are gone (false). */
++export class ShmPinned {
++	readonly mem: Uint8Array;
++	readonly words: Int32Array;
++	#tok: Int32Array;
++	#pin: Int32Array;
++	#place: ShmPlace;
++	constructor(memory: SharedArrayBuffer, table: SharedArrayBuffer, place: ShmPlace) {
++		this.mem = new Uint8Array(memory);
++		this.words = new Int32Array(memory);
++		this.#tok = new Int32Array(table, 0, SHARE_SLOTS);
++		this.#pin = new Int32Array(table, SHARE_SLOTS * 4, SHARE_SLOTS);
++		this.#place = place;
++	}
++	/** Where the export starts in the kernel's memory. */
++	get start(): number {
++		return this.#place.runAddr[0]!;
++	}
++	hold(f: () => void): boolean {
++		const { slot, token } = this.#place;
++		Atomics.store(this.#pin, slot, 1);
++		try {
++			if (Atomics.load(this.#tok, slot) !== token) return false;
++			f();
++			return true;
++		} finally {
++			Atomics.store(this.#pin, slot, 0);
++			Atomics.notify(this.#pin, slot);
++		}
++	}
++	write(offset: number, data: Uint8Array): void {
++		eachRun(this.#place, offset, data.length, (a, pos, n) => this.mem.set(data.subarray(pos, pos + n), a));
++	}
++	read(offset: number, out: Uint8Array): void {
++		copyOut(this.mem, this.#place, offset, out.length, out, "read");
++	}
++}
++
+ /**
+  * The owner's side: the kernel's memory and the slot table from the worker,
+  * and the places of the exports it opened. read() and views() pin the slot
+@@ -589,6 +627,11 @@ export class ShmInPlace {
+ 		if (!this.#closed) this.#places.set(id, place);
+ 	}
+ 
++	/** What another thread of the host needs for the same access (RingClient, wasi-program.ts): to the kernel's memory, and to an export once it is opened. */
++	share(id?: number): { memory: SharedArrayBuffer; table: SharedArrayBuffer; place?: ShmPlace } {
++		return { memory: this.#mem.buffer as SharedArrayBuffer, table: this.#tok.buffer as SharedArrayBuffer, place: id === undefined ? undefined : this.#places.get(id) };
++	}
++
+ 	/** The export is gone. */
+ 	drop(id: number): void {
+ 		this.#places.delete(id);
+@@ -798,6 +841,8 @@ export interface ShmLocal {
+ 	read(id: number, offset: number, length: number, out?: Uint8Array): Uint8Array;
+ 	write(id: number, offset: number, data: Uint8Array): void;
+ 	views(id: number, offset: number, length: number): Uint8Array[];
++	/** ShmInPlace.share() (worker mode). */
++	share?(id?: number): { memory: SharedArrayBuffer; table: SharedArrayBuffer; place?: ShmPlace };
+ }
+ 
+ /** How a ShmClient runs calls: on ShmDevice (inline) or across to the worker. */
+diff --git a/js/core/wasi-exec.ts b/js/core/wasi-exec.ts
+index 15d3efd..4977d96 100644
+--- a/js/core/wasi-exec.ts
++++ b/js/core/wasi-exec.ts
+@@ -61,11 +61,12 @@
+ 
+ import type { Vsock, VsockConnection, VsockListener } from "./vsock.ts";
+ import {
+-	CH_CPU0, CH_DATA, CH_INITIAL, CH_WAITED, CH_WAITING, CH_LEN, CH_MAX, CH_REP, CH_REQ, CH_SIGNAL, CH_SPAWNED, channelRoom, CPU_BYTES, CPU_DONE, CPU_LIVE, Enc, EV_SIGNAL, H_CPU, hostClockNs,
+-	HOST_FUNCTIONS, OP_DATA, OP_END, OP_EXIT, OP_EXTEND, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, POSIX_MODULE, type ProgramClock, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
+-	type WasiFromProgram, type WasiProgramEndpoint, type WasiToProgram,
++	CH_CPU0, CH_DATA, CH_INITIAL, CH_WAITED, CH_WAITING, CH_LEN, CH_MAX, CH_REP, CH_REQ, CH_SIGNAL, CH_SPAWNED, channelRoom, CPU_BYTES, CPU_DONE, CPU_LIVE, Enc, EV_SIGNAL, H_CPU, H_LATE, hostClockNs,
++	HOST_FUNCTIONS, OP_DATA, OP_END, OP_EXIT, OP_EXTEND, OP_MODULE, OP_REPLY, OP_RING, OP_START, OP_THREAD, POSIX_MODULE, type ProgramClock, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
++	type RingShare, type WasiFromProgram, type WasiProgramEndpoint, type WasiToProgram,
+ } from "./wasi-program.ts";
+ import { sharedMemoryAvailable } from "./worker-shared.ts";
++import type { Shm, ShmClient } from "./shm.ts";
+ import { errorText } from "./output.ts";
+ 
+ export type { WasiFromProgram, WasiImportContext, WasiImportFactory, WasiProgramEndpoint, WasiProgramPort, WasiToProgram } from "./wasi-program.ts";
+@@ -81,6 +82,12 @@ export interface WasiExecOptions {
+ 	log?: (msg: string) => void;
+ 	/** Workers kept for the next program once theirs ended by itself (default 2). */
+ 	idleWorkers?: number;
++	/**
++	 * The machine's `vm.shm` (the shm option): on an SMP kernel with the shared
++	 * transport a program's requests then go through memory that its worker
++	 * and kwwasi share, about ten times faster (kwwasi.c, "The ring").
++	 */
++	shm?: Shm;
+ 	/**
+ 	 * Compiled modules kept, least recently used dropped first: at most
+ 	 * `count` (default 16) and `bytes` of module files (default 512 MiB; the
+@@ -253,7 +260,7 @@ export function serveWasiProgramsWith(vsock: Vsock, opts: WasiExecOptions & Wasi
+ 			throw new TypeError(`serveWasiPrograms: the import module ${mod} is the host's own`);
+ 		imports.set(mod, new URL(url).href);
+ 	}
+-	const ctx: RunContext = { log, maxModule, stats, busy, cache, pool, shared, imports, programs: new Map() };
++	const ctx: RunContext = { log, maxModule, stats, busy, cache, pool, shared, shm: opts.shm as ShmClient | undefined, imports, programs: new Map() };
+ 	const listener: VsockListener = vsock.listen(port, (conn) => {
+ 		void accept(conn, ctx).catch((e) => log(`[wasi] ${errorText(e)}`));
+ 	});
+@@ -285,6 +292,8 @@ class Busy {
+ 	}
+ }
+ 
++/** Room for a ring's page list: 33 pages, each a run of its own at worst. */
++const RING_PLACE_BYTES = 4096;
+ const nsToMs = (ns: bigint) => Number(ns) / 1e6;
+ 
+ interface RunContext {
+@@ -295,6 +304,7 @@ interface RunContext {
+ 	cache: ModuleCache;
+ 	pool: WorkerPool;
+ 	shared: boolean;
++	shm: ShmClient | undefined;
+ 	/** The embedder's import modules (WasiExecOptions.imports): their URLs. */
+ 	imports: Map<string, string>;
+ 	/** Running programs by their token (MODULE gave it to kwwasi; its THREAD frames bring it back). */
+@@ -811,10 +821,11 @@ class Link {
+ 	 * One request to kwwasi: its REPLY body, or null when it is stopped or
+ 	 * broken. `place` gives where the body goes (the shared channel), else
+ 	 * it is a buffer of its own (transferable); undefined from it: no room.
++	 * No `frame`: the request is made already, through the ring.
+ 	 * The thread waits meanwhile; it computes again once the body is handed
+ 	 * back (the caller does that at once).
+ 	 */
+-	async request(frame: Uint8Array, place?: (len: number) => Uint8Array | undefined): Promise<Uint8Array | null> {
++	async request(frame: Uint8Array | null, place?: (len: number) => Uint8Array | undefined): Promise<Uint8Array | null> {
+ 		if (this.stopped) return null;
+ 		this.running(false);
+ 		try {
+@@ -823,9 +834,9 @@ class Link {
+ 			this.running(true);
+ 		}
+ 	}
+-	async #request(frame: Uint8Array, place?: (len: number) => Uint8Array | undefined): Promise<Uint8Array | null> {
++	async #request(frame: Uint8Array | null, place?: (len: number) => Uint8Array | undefined): Promise<Uint8Array | null> {
+ 		this.#ctx.stats.requests++;
+-		this.send(frame);
++		if (frame) this.send(frame);
+ 		const { h, len } = await (this.#next ?? this.#head());
+ 		let body: Uint8Array | null = null;
+ 		if (len >= 4) {
+@@ -861,9 +872,36 @@ class Link {
+ 				if (this.#ctl) Atomics.store(this.#ctl, CH_SIGNAL, 1);
+ 				continue;
+ 			}
++			if (op === OP_RING && len === 4) {
++				const id = await this.reader.exact(4);
++				if (id) void this.#ringPlace(view(id).getUint32(0, true)).catch(() => {});
++				continue;
++			}
+ 			return { h, len: op === OP_REPLY ? len : -1 };
+ 		}
+ 	}
++	/** What the worker needs for the ring (RingShare), or undefined: requests go over the connection. Asks kwwasi for one. */
++	ring(): RingShare | undefined {
++		const s = this.#ctl && this.#ctx.shm?.backend.local?.share?.();
++		if (!s) return undefined;
++		this.#place = new SharedArrayBuffer(RING_PLACE_BYTES);
++		this.send(new Enc().frame(OP_RING));
++		return { memory: s.memory, table: s.table, place: this.#place };
++	}
++	#place: SharedArrayBuffer | undefined;
++	/** kwwasi's ring is export `id`: tell the worker where its pages are. */
++	async #ringPlace(id: number): Promise<void> {
++		const shm = this.#ctx.shm;
++		if (!shm || !this.#place) return;
++		await shm.openId(id);
++		const place = shm.backend.local?.share?.(id).place;
++		if (!place) return;
++		const { slot, token, size, writable } = place;
++		const b = utf8.encode(JSON.stringify({ slot, token, size, writable, runOff: [...place.runOff], runAddr: [...place.runAddr], runLen: [...place.runLen] }));
++		if (b.length > RING_PLACE_BYTES - 4) return;
++		new Uint8Array(this.#place, 4).set(b);
++		Atomics.store(new Int32Array(this.#place, 0, 1), 0, b.length);
++	}
+ 	/** The next REPLY's header, read ahead: for the program's own connection when it imports the process module, as its signals come between requests too. */
+ 	#next: Promise<{ h: boolean; len: number }> | undefined;
+ 	watch(): void {
+@@ -938,7 +976,7 @@ class Link {
+ 					n = 12;
+ 				} else {
+ 					// The reply is read straight into the channel, over the request.
+-					const body = await this.request(new Uint8Array(channel, CH_DATA, len), (n) => channelRoom(channel, n) ? new Uint8Array(channel, CH_DATA, n) : undefined);
++					const body = await this.request(len === 8 && op[0] === H_LATE ? null : new Uint8Array(channel, CH_DATA, len), (n) => channelRoom(channel, n) ? new Uint8Array(channel, CH_DATA, n) : undefined);
+ 					if (!body) return;
+ 					n = body.length;
+ 				}
+@@ -1118,7 +1156,7 @@ class Program {
+ 			if (n) ctx.log(`[wasi] ${this.name}: kwwasi went away; worker${n > 1 ? "s" : ""} terminated`);
+ 		});
+ 		const { module, memory: mem } = this.#compiled;
+-		const start: Extract<WasiToProgram, { t: "start" }> = { t: "start", module, name: this.name, ...this.#start, channel, thread, cpu: this.#cpu };
++		const start: Extract<WasiToProgram, { t: "start" }> = { t: "start", module, name: this.name, ...this.#start, channel, thread, cpu: this.#cpu, ring: thread || this.#memory ? undefined : link.ring() };
+ 		if (this.#memory) start.memory = this.#memory;
+ 		else if (mem) start.memoryType = { initial: mem.initial, maximum: mem.maximum };
+ 		const go = () => {
+diff --git a/js/core/wasi-program.ts b/js/core/wasi-program.ts
+index 4f8d771..3da571f 100644
+--- a/js/core/wasi-program.ts
++++ b/js/core/wasi-program.ts
+@@ -65,8 +65,10 @@
+ // program (wasi-exec.ts, WorkerPool).
+ // Universal: no node: imports, no DOM.
+ 
++import { ShmPinned, type ShmPlace } from "./shm.ts";
++
+ /** @internal kwwasi.c's protocol version and the frames the owner handles. */
+-export const WASI_PROTOCOL_VERSION = 5;
++export const WASI_PROTOCOL_VERSION = 6;
+ export const OP_START = 1;
+ export const OP_REPLY = 2;
+ export const OP_EXIT = 3;
+@@ -76,6 +78,7 @@ export const OP_END = 6;
+ export const OP_THREAD = 7;
+ export const OP_EXTEND = 8;
+ export const EV_SIGNAL = 9;
++export const OP_RING = 10;
+ /** @internal The token in MODULE and THREAD frames (kwwasi.c TOKEN). */
+ export const WASI_TOKEN_BYTES = 16;
+ const R_READ = 16;
+@@ -200,6 +203,19 @@ export const CH_SIGNAL = 4, CH_SPAWNED = 5;
+  * the caller's (u64 ns), the finished ones' and the running ones' now.
+  */
+ export const H_CPU = 256;
++/** @internal Another: the reply to a request that went through the ring (Ring) comes over the connection. */
++export const H_LATE = 257;
++/**
++ * @internal The ring (kwwasi.c, "The ring"): the kernel's memory and the table
++ * of exports (ShmInPlace.share()), and `place`, where the owner writes the
++ * ring's ShmPlace once kwwasi has made one: Int32 length (0: none yet), then
++ * that many bytes of JSON.
++ */
++export interface RingShare { memory: SharedArrayBuffer; table: SharedArrayBuffer; place: SharedArrayBuffer }
++const RING_HEAD = 64, RING_DATA = 128 << 10;
++const REQ_WATCHED = 1, REQ_POSTED = 2;
++const REP_WATCHED = 0, REP_READY = 1, REP_ASLEEP = 2;
++const SYS_EXECVE = 221;
+ /**
+  * @internal A threaded program's CPU words ("start"'s `cpu`, 16 bytes):
+  * BigInt64 CPU_DONE, the CPU time of its threads that returned (ns), and
+@@ -471,6 +487,8 @@ export type WasiToProgram =
+ 		t: "start"; module: WebAssembly.Module; name: string; args: Uint8Array[]; env: Uint8Array[]; preopens: Array<[number, Uint8Array]>;
+ 		/** The shared channel (CH_*): requests go through it, not as messages, and the imports block instead of suspending. */
+ 		channel?: SharedArrayBuffer;
++		/** With the channel, on an SMP kernel with kwshm: requests can skip the owner. */
++		ring?: RingShare;
+ 		/** env.memory when the module imports a shared one (the owner made it; every thread gets it). */
+ 		memory?: WebAssembly.Memory;
+ 		/** env.memory's limits when the module imports one that is not shared (made here). */
+@@ -550,7 +568,7 @@ export function serveWasiProgram(port: WasiProgramPort): void {
+ 	let prog: Program | undefined;
+ 	port.listen((msg) => {
+ 		if (msg.t === "start" && !prog) {
+-			const p = prog = new Program(port, msg.args, msg.env, new Map(msg.preopens), msg.channel);
++			const p = prog = new Program(port, msg.args, msg.env, new Map(msg.preopens), msg.channel, msg.ring);
+ 			void p.run(msg).finally(() => {
+ 				if (prog === p) prog = undefined;
+ 			});
+@@ -581,6 +599,10 @@ class Program {
+ 	#ch: SharedArrayBuffer | undefined;
+ 	#ctl: Int32Array | undefined;
+ 	#seq = 0;
++	/** The ring's place to come (#share), then the ring. */
++	#share: RingShare | undefined;
++	#sharePlace: Int32Array | undefined;
++	#ring: ShmPinned | undefined;
+ 	#clock: ProgramClock = { real: 0n, mono: 0n, start: 0n };
+ 	/** The guest's clocks less performance.now() (ns): realtime's, and monotonic's as a number (exact below 2^53 ns). */
+ 	#realBase = 0n;
+@@ -600,7 +622,9 @@ class Program {
+ 	/** This thread sees kwwasi's EV_SIGNAL in CH_SIGNAL (the shared path, the program's own thread); else #sigtake() asks. */
+ 	#sigHint = false;
+ 
+-	constructor(port: WasiProgramPort, args: Uint8Array[], env: Uint8Array[], preopens: Map<number, Uint8Array>, channel?: SharedArrayBuffer) {
++	constructor(port: WasiProgramPort, args: Uint8Array[], env: Uint8Array[], preopens: Map<number, Uint8Array>, channel?: SharedArrayBuffer, ring?: RingShare) {
++		this.#share = ring;
++		this.#sharePlace = ring && new Int32Array(ring.place, 0, 1);
+ 		this.#port = port;
+ 		this.#args = args;
+ 		this.#env = env;
+@@ -722,7 +746,7 @@ class Program {
+ 		const more = tail ? tail.reduce((n, t) => n + t.length, 0) : 0;
+ 		const head = req.frame(op, more);
+ 		if (!channelRoom(ch, head.length + more)) return { err: E.NAMETOOLONG, linux: EBIG, data: new Uint8Array() };
+-		const area = new Uint8Array(ch, CH_DATA, head.length + more);
++		let area = new Uint8Array(ch, CH_DATA, head.length + more);
+ 		area.set(head);
+ 		if (tail) {
+ 			let at = head.length;
+@@ -731,6 +755,15 @@ class Program {
+ 				at += t.length;
+ 			}
+ 		}
++		if (this.#sharePlace && Atomics.load(this.#sharePlace, 0)) this.#ringOpen();
++		if (this.#ring && area.length <= RING_DATA && !(op === R_SYSCALL && head[8] === SYS_EXECVE)) {
++			const body = this.#ringCall(this.#ring, ch, area);
++			if (body) return toReply(body);
++			if (body === null) {
++				new Uint32Array(ch, CH_DATA, 1)[0] = H_LATE;
++				area = new Uint8Array(ch, CH_DATA, 8);
++			}
++		}
+ 		Atomics.store(ctl, CH_LEN, area.length);
+ 		const seq = ++this.#seq | 0;
+ 		Atomics.store(ctl, CH_REQ, seq);
+@@ -748,6 +781,47 @@ class Program {
+ 		if (!len) throw new ProcExit(0); // no more kwwasi, so nobody sees the code (Link.dismiss())
+ 		return toReply(new Uint8Array(ch, CH_DATA, len));
+ 	}
++	#ringOpen(): void {
++		const { memory, table, place } = this.#share!;
++		this.#share = this.#sharePlace = undefined;
++		const n = new Int32Array(place, 0, 1)[0]!;
++		this.#ring = new ShmPinned(memory, table, JSON.parse(new TextDecoder().decode(new Uint8Array(place, 4, n).slice())) as ShmPlace);
++	}
++	/**
++	 * The request in `area` (the channel's) through the ring: its reply, there;
++	 * undefined when kwwasi does not watch the ring, so the request is still to
++	 * be sent; null when the reply comes over the connection (H_LATE). The
++	 * pages are held only while they are touched: kwwasi can end at any time.
++	 */
++	#ringCall(ring: ShmPinned, ch: SharedArrayBuffer, area: Uint8Array): Uint8Array | null | undefined {
++		const w = ring.words, req = ring.start >> 2, rep = req + 1;
++		if (Atomics.load(w, req) !== REQ_WATCHED) return undefined;
++		let posted = false;
++		const live = ring.hold(() => {
++			ring.write(RING_HEAD, area);
++			w[req + 2] = area.length;
++			Atomics.store(w, rep, REP_WATCHED);
++			posted = Atomics.compareExchange(w, req, REQ_WATCHED, REQ_POSTED) === REQ_WATCHED;
++		});
++		if (!live) this.#ring = undefined;
++		if (!posted) return undefined;
++		for (let i = 0, end = 0; Atomics.load(w, rep) === REP_WATCHED; i++) {
++			// The clock costs more than a look at the word.
++			if (!(i & 15)) {
++				const t = performance.now();
++				if (!end) end = t + SPIN_MS;
++				else if (t > end) break;
++			}
++			pause?.();
++		}
++		let body: Uint8Array | null = null;
++		if (!ring.hold(() => {
++			if (Atomics.compareExchange(w, rep, REP_WATCHED, REP_ASLEEP) !== REP_READY) return;
++			body = new Uint8Array(ch, CH_DATA, w[req + 3]!);
++			ring.read(RING_HEAD, body);
++		})) this.#ring = undefined;
++		return body;
++	}
+ 	/** Sleep `ms` (poll_oneoff with only clocks). */
+ 	#sleep(ms: number): Maybe<void> {
+ 		// setTimeout() drops the fraction of a millisecond, which would end the sleep early.
+diff --git a/js/core/worker-host.ts b/js/core/worker-host.ts
+index 99fc827..1863b9e 100644
+--- a/js/core/worker-host.ts
++++ b/js/core/worker-host.ts
+@@ -581,6 +581,7 @@ export class WorkerKernel implements KernelHandle {
+ 					read: (id, offset, length, out) => ip.read(id, offset, length, out),
+ 					write: (id, offset, data) => ip.write(id, offset, data),
+ 					views: (id, offset, length) => ip.views(id, offset, length),
++					share: (id) => ip.share(id),
+ 				};
+ 			}
+ 			break;
