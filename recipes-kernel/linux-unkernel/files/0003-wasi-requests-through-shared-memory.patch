@@ -22,7 +22,7 @@ Signed-off-by: Thomas Roos <thomas@roosesweb.de>
  6 files changed, 297 insertions(+), 19 deletions(-)
 
 diff --git a/guest/src/kwwasi.c b/guest/src/kwwasi.c
-index 725cd08..5203a76 100644
+index 3dc395b..5e19442 100644
 --- a/guest/src/kwwasi.c
 +++ b/guest/src/kwwasi.c
 @@ -288,6 +288,7 @@

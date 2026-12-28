@@ -15,8 +15,8 @@ Signed-off-by: Thomas Roos <thomas@roosesweb.de>
 ---
  guest/base/initramfs/init       |   7 ++
  guest/base/rootfs/usr/lib/kw/rc |   2 +-
- guest/src/kwwasi.c              | 162 ++++++++++++++++++++++++++++++++++++++--
- 3 files changed, 165 insertions(+), 6 deletions(-)
+ guest/src/kwwasi.c              | 167 ++++++++++++++++++++++++++++++++++++++--
+ 3 files changed, 168 insertions(+), 8 deletions(-)
 
 diff --git a/guest/base/initramfs/init b/guest/base/initramfs/init
 index 8510b8d..aca4fe9 100755
@@ -50,9 +50,18 @@ index 31d8e86..7d471a0 100755
  dev() {
  	g=$1 m=$2
 diff --git a/guest/src/kwwasi.c b/guest/src/kwwasi.c
-index 66cfbf6..725cd08 100644
+index 66cfbf6..3dc395b 100644
 --- a/guest/src/kwwasi.c
 +++ b/guest/src/kwwasi.c
+@@ -12,7 +12,7 @@
+  * for an executable .wasm file. PATH is the file name exec was given (for
+  * a program found through $PATH, the shell's full path; a symlink's own
+  * name, not its target). The program's argv[0] is ARGV0, except that an
+- * ARGV0 without a slash (found through $PATH) becomes PATH, so a program
++ * ARGV0 that is PATH's last part (found through $PATH) becomes PATH, so a program
+  * that finds its files from argv[0] (CPython's stdlib) works from $PATH,
+  * and a multicall program still sees the name it was called by. The host
+  * side is js/core/wasi-exec.ts. This process stays the program as far as
 @@ -106,11 +106,14 @@
   *   and how much the kernel reads or writes there: a call nobody described
   *   could write past its buffer into this process's heap, and the program
@@ -335,3 +344,13 @@ index 66cfbf6..725cd08 100644
  	if (fd < 0 || fstat(fd, &st) < 0)
  		die(argv[1]);
  	mod_fd = high(fd, 530);
+@@ -2887,7 +3039,8 @@ int main(int argc, char **argv)
+ 	bu32(&start, geteuid());
+ 	bu32(&start, getgid());
+ 	bu32(&start, getegid());
+-	bstr(&start, strchr(argv[2], '/') ? argv[2] : argv[1]);
++	/* Only a name that $PATH found becomes the path: a caller's own ("-sh", "sh" for busybox) says what the program is to be. */
++	bstr(&start, strrchr(argv[1], '/') && !strcmp(strrchr(argv[1], '/') + 1, argv[2]) ? argv[1] : argv[2]);
+ 	for (int i = 3; i < argc; i++)
+ 		bstr(&start, argv[i]);
+ 	for (int i = 0; i < envc; i++)

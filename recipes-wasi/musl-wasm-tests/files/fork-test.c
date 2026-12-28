@@ -76,9 +76,24 @@ static int own_signal(void)
 	return 1;
 }
 
-int main(void)
+// A program has the name that its caller gives it, not its file's.
+static int own_name(const char *self)
+{
+	int status;
+	pid_t pid = fork();
+
+	if (!pid) {
+		execl(self, "-name", "child", (char *)0);
+		_exit(1);
+	}
+	return pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 42;
+}
+
+int main(int argc, char **argv)
 {
 	int status = -1, pid;
+
+	if (argc == 2) return strcmp(argv[0], "-name") ? 1 : 42;
 
 	check("a few pages", memory(4, 1));
 	check("300 separate pages", memory(600, 2 * PAGE / 4));
@@ -91,5 +106,6 @@ int main(void)
 	if (!pid) _exit(memory(100, 1) ? 0 : 1);
 	check("fork in a forked process", pid > 0 && waitpid(pid, &status, 0) == pid && !status);
 	check("a signal to itself comes before kill() returns", own_signal());
+	check("exec with a name of its own", own_name(argv[0]));
 	return failed;
 }
