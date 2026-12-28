@@ -7,7 +7,9 @@ headers, for the build only."
 # The same source and patches as the target's musl.
 FILESEXTRAPATHS:prepend := "${THISDIR}/files:${COREBASE}/meta/recipes-core/musl/musl:"
 require recipes-core/musl/musl_git.bb
-SRC_URI += "file://0001-Add-a-wasm32-port-for-Linux-guests-of-unkernel.patch"
+SRC_URI += "file://0001-Add-a-wasm32-port-for-Linux-guests-of-unkernel.patch \
+            file://wasm-asyncify-list.py \
+"
 
 PROVIDES = "${PN}"
 PACKAGES = "${PN}"
@@ -34,6 +36,7 @@ do_compile() {
 do_install() {
     unset CFLAGS CPPFLAGS CXXFLAGS LDFLAGS CROSS_COMPILE
     oe_runmake install-headers install-libs DESTDIR=${D}
+    install -m 0644 ${UNPACKDIR}/wasm-asyncify-list.py ${D}${libdir}/musl-wasm/
     # The guest's kernel has arm64's ABI; only a long is shorter here.
     inc=${D}${libdir}/musl-wasm/include
     for d in asm asm-generic linux misc mtd rdma scsi sound video; do

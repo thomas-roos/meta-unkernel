@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -156,6 +157,50 @@ static void files(void)
 	check("recvmsg()", recvmsg(fd[1], &m, 0) == 3 && !memcmp(big, "abc", 3));
 }
 
+static sigjmp_buf back;
+static void jump(int sig)
+{
+	siglongjmp(back, sig);
+}
+static void forks(int sig)
+{
+	fork();
+}
+/* Down in functions that call each other, and out of them. */
+static volatile int depth;
+static __attribute__((noinline)) int down(int n)
+{
+	depth++;
+	if (!n)
+		raise(SIGUSR2);
+	return n + down(n - 1);
+}
+static void handlers(void)
+{
+	pid_t pid;
+	int n;
+
+	signal(SIGUSR2, jump);
+	for (n = 0; n < 3; n++)
+		if (!sigsetjmp(back, 1))
+			down(100);
+	pid = fork();
+	if (!pid)
+		_exit(depth == 303 ? 7 : 1);
+	n = end_of(pid);
+	check("longjmp() out of a handler, then fork()", WEXITSTATUS(n) == 7);
+	pid = fork();
+	if (!pid) {
+		/* Its message is no fault here. */
+		close(2);
+		signal(SIGUSR2, forks);
+		raise(SIGUSR2);
+		_exit(0);
+	}
+	n = end_of(pid);
+	check("fork() in a handler ends the program", WIFSIGNALED(n) && WTERMSIG(n) == SIGABRT);
+}
+
 int main(void)
 {
 	pid_t pid;
@@ -164,6 +209,7 @@ int main(void)
 	waiting();
 	between();
 	files();
+	handlers();
 	check("system()", WEXITSTATUS(system("exit 5")) == 5);
 	pid = fork();
 	if (!pid)

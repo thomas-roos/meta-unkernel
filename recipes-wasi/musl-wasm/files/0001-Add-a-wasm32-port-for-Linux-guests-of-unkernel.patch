@@ -12,8 +12,10 @@ What a wasm module cannot do by itself:
 
 - fork(): Asyncify (wasm-opt --asyncify) unwinds the stack into memory. The
   child is a new instance of the same program, gets the parent's memory
-  through a pipe and rewinds. The same serves setjmp() and longjmp(). A
-  program that uses none of them does not need the pass.
+  through a pipe and rewinds. The same serves setjmp(); longjmp() leaves by
+  an exception. A program that uses none of them does not need the pass, and
+  in others only the functions that can be below a fork() or setjmp(), as it
+  makes code two to three times slower.
 - Signals: a handler runs at the end of a system call. alarm() and
   setitimer() are deadlines of the waiting calls.
 - Threads: none, pthread_create() fails with EAGAIN.
@@ -41,22 +43,23 @@ Signed-off-by: Thomas Roos <thomas@roosesweb.de>
  arch/wasm32/syscall_arch.h           |  17 +
  configure                            |   1 +
  src/env/wasm32/__init_tls.c          |  30 ++
- src/env/wasm32/__libc_start_main.c   |  52 ++
+ src/env/wasm32/__libc_start_main.c   |  53 ++
  src/env/wasm32/__set_thread_area.c   |   7 +
  src/internal/wasm32/posix-proc.h     | 152 ++++++
- src/internal/wasm32/syscall.c        | 917 +++++++++++++++++++++++++++++++++++
+ src/internal/wasm32/syscall.c        | 921 +++++++++++++++++++++++++++++++++++
  src/internal/wasm32/unkernel-linux.h | 100 ++++
- src/internal/wasm32/wasm.h           |  36 ++
+ src/internal/wasm32/wasm.h           |  45 ++
  src/process/wasm32/_Fork.c           |  13 +
  src/process/wasm32/posix_spawn.c     |  82 ++++
  src/process/wasm32/vfork.c           |   7 +
- src/setjmp/wasm32/setjmp.c           | 321 ++++++++++++
+ src/setjmp/wasm32/setjmp.c           | 336 +++++++++++++
+ src/setjmp/wasm32/unwind.c           |  40 ++
  src/signal/wasm32/siglongjmp.c       |   8 +
  src/signal/wasm32/sigsetjmp.c        |   1 +
  src/string/wasm32/memcpy.c           |   2 +
  src/string/wasm32/memmove.c          |   2 +
  src/string/wasm32/memset.c           |   2 +
- 35 files changed, 2380 insertions(+)
+ 36 files changed, 2449 insertions(+)
 
 diff --git a/arch/wasm32/atomic_arch.h b/arch/wasm32/atomic_arch.h
 new file mode 100644
@@ -860,10 +863,10 @@ index 0000000..27bee10
 +}
 diff --git a/src/env/wasm32/__libc_start_main.c b/src/env/wasm32/__libc_start_main.c
 new file mode 100644
-index 0000000..bffea5c
+index 0000000..541d219
 --- /dev/null
 +++ b/src/env/wasm32/__libc_start_main.c
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,53 @@
 +#include <elf.h>
 +#include <stdlib.h>
 +#include <string.h>
@@ -883,7 +886,7 @@ index 0000000..bffea5c
 +int main(int, char **);
 +
 +/* Returns, and with it _start() goes on: the compiler must not see an exit() here (__wasm_drive()). */
-+static __attribute__((__noinline__)) void run(void)
++static __attribute__((__noinline__)) int run(double unused)
 +{
 +	static size_t aux[2] = { AT_NULL };
 +	uint32_t argc, alen, envc, elen;
@@ -908,12 +911,13 @@ index 0000000..bffea5c
 +	__syscall(SYS_close, 3);
 +	__wasm_call_ctors();
 +	status = main(argc, v);
++	return 0;
 +}
 +
 +__attribute__((__export_name__("_start"))) void _start(void)
 +{
 +	if (__wasm_drive) __wasm_drive(run);
-+	else run();
++	else run(0);
 +	exit(status);
 +}
 diff --git a/src/env/wasm32/__set_thread_area.c b/src/env/wasm32/__set_thread_area.c
@@ -1089,10 +1093,10 @@ index 0000000..ad7862b
 +#endif
 diff --git a/src/internal/wasm32/syscall.c b/src/internal/wasm32/syscall.c
 new file mode 100644
-index 0000000..b5c55f2
+index 0000000..27e8f24
 --- /dev/null
 +++ b/src/internal/wasm32/syscall.c
-@@ -0,0 +1,917 @@
+@@ -0,0 +1,921 @@
 +/*
 + * Linux's system calls for a WebAssembly program: those that wait for data
 + * (read, write) are WASI's, the others go to the guest's kernel through
@@ -1424,6 +1428,8 @@ index 0000000..b5c55f2
 +	return r;
 +}
 +
++int __wasm_handlers;
++
 +/* Runs the handlers of what came. 0: none ran; 1: only such as let a call go on (SA_RESTART); 2: others. */
 +static int deliver(void)
 +{
@@ -1454,6 +1460,7 @@ index 0000000..b5c55f2
 +			action[sig].handler = SIG_DFL;
 +			set_how(sig, SIG_DFL);
 +		}
++		__wasm_handlers++;
 +		if (k.flags & SA_SIGINFO) {
 +			siginfo_t si = { .si_signo = sig };
 +			ucontext_t uc = { 0 };
@@ -1461,6 +1468,7 @@ index 0000000..b5c55f2
 +		} else {
 +			k.handler(sig);
 +		}
++		__wasm_handlers--;
 +		blocked = old;
 +		if (caught & ~blocked) {
 +			pp_sigtake(caught & ~blocked, &new);
@@ -2118,10 +2126,10 @@ index 0000000..45a4bd7
 +#endif
 diff --git a/src/internal/wasm32/wasm.h b/src/internal/wasm32/wasm.h
 new file mode 100644
-index 0000000..118db81
+index 0000000..efab889
 --- /dev/null
 +++ b/src/internal/wasm32/wasm.h
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,45 @@
 +/* The host's functions, and what the port's files share. */
 +#ifndef WASM_H
 +#define WASM_H
@@ -2154,9 +2162,18 @@ index 0000000..118db81
 +hidden int __wasm_errno(int wasi);
 +/* This program's file, for starting it again. */
 +hidden const char *__wasm_self(void);
-+/* src/setjmp/wasm32/setjmp.c: runs `run`, which that can unwind. Only in programs that use it. */
-+extern weak hidden void __wasm_drive(void (*run)(void));
++/*
++ * src/setjmp/wasm32/setjmp.c: runs `run`, which that can unwind. Only in
++ * programs that use it. No other function has this type: what finds the
++ * callers of fork() (the layer's wasm-asyncify-list) goes by types.
++ */
++extern weak hidden void __wasm_drive(int (*run)(double));
++/* Leaves f(), which __wasm_catch() runs and which gives 1 then, else 0. */
++hidden _Noreturn void __wasm_throw(void);
++hidden int __wasm_catch(int (*f)(double));
 +hidden long __wasm_fork(void);
++/* How many signal handlers run: fork() and setjmp() cannot save the stack below one. */
++extern hidden int __wasm_handlers;
 +#endif
 diff --git a/src/process/wasm32/_Fork.c b/src/process/wasm32/_Fork.c
 new file mode 100644
@@ -2280,17 +2297,24 @@ index 0000000..9ba8838
 +}
 diff --git a/src/setjmp/wasm32/setjmp.c b/src/setjmp/wasm32/setjmp.c
 new file mode 100644
-index 0000000..f4e3355
+index 0000000..085766f
 --- /dev/null
 +++ b/src/setjmp/wasm32/setjmp.c
-@@ -0,0 +1,321 @@
+@@ -0,0 +1,336 @@
 +/*
 + * setjmp(), longjmp() and fork(), with binaryen's Asyncify, which the program
 + * must be put through (wasm-opt --asyncify): the program's stack is unwound
 + * to __wasm_drive(), which has it in memory then, and winds it up again, here,
-+ * in a copy (fork) or as it was before (longjmp). A forked process is this
-+ * program started again, which gets this one's memory through a pipe before
-+ * anything else runs.
++ * in a copy (fork) or as it was before (longjmp). longjmp() itself needs no
++ * unwinding: it leaves by an exception (unwind.c).
++ *
++ * Asyncify makes code two to three times slower, so only those functions go
++ * through it that can be below a fork() or setjmp(): wasm-asyncify-list finds
++ * them. Signal handlers and callbacks of the C library, as qsort()'s, are
++ * taken to call neither.
++ *
++ * A forked process is this program started again, which gets this one's memory
++ * through a pipe before anything else runs.
 + */
 +#define _GNU_SOURCE
 +#include <errno.h>
@@ -2318,7 +2342,7 @@ index 0000000..f4e3355
 +static uintptr_t stack_pointer;
 +
 +/* What setjmp() saved. Dead ones, of functions that returned, are freed by the next setjmp(). */
-+struct saved { struct saved *next; void *env; uintptr_t sp; size_t len; char data[]; };
++struct saved { struct saved *next; void *env; uintptr_t sp; int handlers; size_t len; char data[]; };
 +static struct saved *saves;
 +
 +static inline uintptr_t get_sp(void)
@@ -2340,6 +2364,12 @@ index 0000000..f4e3355
 +		rewinding = 0;
 +		return value;
 +	}
++	if (__wasm_handlers) {
++		static const char text[] = "musl-wasm: fork() or setjmp() in a signal handler is not possible\n";
++
++		__syscall(SYS_write, 2, text, sizeof(text) - 1);
++		abort();
++	}
 +	want = why;
 +	stack.f = (struct frames){ stack.data, stack.data + sizeof(stack.data) };
 +	start_unwind(&stack.f);
@@ -2358,8 +2388,8 @@ index 0000000..f4e3355
 +{
 +	env = e;
 +	value = v ? v : 1;
-+	leave(LONGJMP);
-+	__builtin_unreachable();
++	want = LONGJMP;
++	__wasm_throw();
 +}
 +weak_alias(setjmp, _setjmp);
 +weak_alias(longjmp, _longjmp);
@@ -2401,7 +2431,7 @@ index 0000000..f4e3355
 +	s = malloc(sizeof(*s) + len);
 +	if (!s)
 +		abort();
-+	*s = (struct saved){ saves, env, stack_pointer, len };
++	*s = (struct saved){ saves, env, stack_pointer, __wasm_handlers, len };
 +	memcpy(s->data, stack.data, len);
 +	saves = s;
 +}
@@ -2416,6 +2446,7 @@ index 0000000..f4e3355
 +	memcpy(stack.data, s->data, s->len);
 +	stack.f.cur = stack.data + s->len;
 +	stack_pointer = s->sp;
++	__wasm_handlers = s->handlers;
 +}
 +
 +/*
@@ -2568,7 +2599,7 @@ index 0000000..f4e3355
 +	return strncmp(buf, "WASI_FORK=", 10) ? -1 : atoi(buf + 10);
 +}
 +
-+void __wasm_drive(void (*run)(void))
++void __wasm_drive(int (*run)(double))
 +{
 +	int fd = forked();
 +
@@ -2582,10 +2613,11 @@ index 0000000..f4e3355
 +		goto resume;
 +	}
 +	for (;;) {
-+		run();
-+		if (want == NONE)
-+			return;
-+		stop_unwind();
++		if (!__wasm_catch(run)) {
++			if (want == NONE)
++				return;
++			stop_unwind();
++		}
 +		stack_pointer = get_sp();
 +		switch (want) {
 +		case SETJMP:
@@ -2604,6 +2636,52 @@ index 0000000..f4e3355
 +		rewinding = 1;
 +		start_rewind(&stack.f);
 +	}
++}
+diff --git a/src/setjmp/wasm32/unwind.c b/src/setjmp/wasm32/unwind.c
+new file mode 100644
+index 0000000..ee7da6e
+--- /dev/null
++++ b/src/setjmp/wasm32/unwind.c
+@@ -0,0 +1,40 @@
++/*
++ * longjmp()'s way out of all functions down to __wasm_drive(): an exception,
++ * so that they need not be made for it. C has no words for one.
++ */
++#include "../../internal/wasm32/wasm.h"
++
++__asm__(
++"	.tagtype	__wasm_longjmp \n"
++"	.section	.tag.__wasm_longjmp,\"\",@\n"
++"	.globl	__wasm_longjmp\n"
++"	.hidden	__wasm_longjmp\n"
++"__wasm_longjmp:\n"
++"	.text\n");
++
++#define EH __attribute__((noinline, target("exception-handling")))
++
++EH _Noreturn void __wasm_throw(void)
++{
++	__asm__ volatile("throw __wasm_longjmp");
++	__builtin_unreachable();
++}
++/* 1 if __wasm_throw() left f(), 0 if that returned. */
++EH int __wasm_catch(int (*f)(double))
++{
++	int thrown;
++
++	__asm__ volatile(
++		"try\n"
++		"f64.const 0.0\n"
++		"local.get %1\n"
++		"call_indirect (f64) -> (i32)\n"
++		"local.set %0\n"
++		"i32.const 0\n"
++		"local.set %0\n"
++		"catch __wasm_longjmp\n"
++		"i32.const 1\n"
++		"local.set %0\n"
++		"end_try\n" : "=r"(thrown) : "r"(f) : "memory");
++	return thrown;
 +}
 diff --git a/src/signal/wasm32/siglongjmp.c b/src/signal/wasm32/siglongjmp.c
 new file mode 100644

@@ -9,7 +9,8 @@ WASM_CC = "zig cc -target wasm32-freestanding -nostdinc -isystem ${WASM_SYSROOT}
 # An undeclared function would become a call with the wrong signature: a trap.
 WASM_CFLAGS = "-mbulk-memory -D__linux__ -D__unix__ -Dlinux \
                -Werror=implicit-function-declaration"
-WASM_LDFLAGS = "${WASM_SYSROOT}/lib/libc.a -Wl,--entry,_start -Wl,-z,stack-size=1048576"
+# -g: wasm_finish needs the names of the functions, and strips them.
+WASM_LDFLAGS = "-g ${WASM_SYSROOT}/lib/libc.a -Wl,--entry,_start -Wl,-z,stack-size=1048576"
 
 # C++, with libcxx-wasm: exceptions, but no threads. Such a program has no fork(),
 # and does not go through wasm_finish: Asyncify cannot do exceptions.
@@ -36,13 +37,20 @@ WASM_CXXFLAGS = "-mbulk-memory -D__linux__ -D__unix__ -Dlinux -D_GNU_SOURCE -DPA
                  -D_LIBCPP_ASSERTION_SEMANTIC_DEFAULT=2 \
                  -D_LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS -D_LIBCXXABI_DISABLE_VISIBILITY_ANNOTATIONS"
 
-# wasm_finish <program>...: gives it fork() and setjmp() (Asyncify), and optimises.
+# wasm_finish <program>...: gives it fork() and setjmp() (Asyncify, only for the functions that need it), and optimises.
+WASM_FEATURES = "--enable-bulk-memory --enable-sign-ext --enable-mutable-globals \
+                 --enable-nontrapping-float-to-int --enable-multivalue --enable-reference-types \
+                 --enable-exception-handling"
 wasm_finish() {
     for f in "$@"; do
-        wasm-opt $f --strip-debug --enable-bulk-memory --enable-sign-ext --enable-mutable-globals \
-            --enable-nontrapping-float-to-int --enable-multivalue --enable-reference-types \
-            --asyncify -O2 -o $f.opt
+        wasm-opt $f ${WASM_FEATURES} -S -o $f.wat
+        python3 ${WASM_SYSROOT}/wasm-asyncify-list.py < $f.wat > $f.list
+        # Without one of them it needs no pass, and an empty list would mean all functions.
+        asyncify=
+        [ ! -s $f.list ] || asyncify="--asyncify --pass-arg=asyncify-onlylist@@$f.list"
+        wasm-opt $f ${WASM_FEATURES} $asyncify -O2 --strip-debug -o $f.opt
         chmod 0755 $f.opt
         mv $f.opt $f
+        rm $f.wat $f.list
     done
 }
