@@ -719,7 +719,7 @@ index c01c73d..52f74c8 100644
  } catch (e) {
  	process.stderr.write(`[host] boot failed: ${(e as Error).stack ?? e}\n`);
 diff --git a/js/core/prog-serve.ts b/js/core/prog-serve.ts
-index 42e657a..8b09593 100644
+index 42e657a..5f3737b 100644
 --- a/js/core/prog-serve.ts
 +++ b/js/core/prog-serve.ts
 @@ -19,7 +19,7 @@
@@ -731,6 +731,15 @@ index 42e657a..8b09593 100644
  import { type Compiled, type ProgramWorker, WorkerPool } from "./wasi-exec.ts";
  import type { WasiProgramEndpoint } from "./wasi-program.ts";
  
+@@ -35,7 +35,7 @@ export const RUNNING_MAX = 64;
+  * worker holds what its last program had until the engine looks, which without another program it does not do. A new
+  * one takes some 25 ms more to start. Zig's programs begin with 257 pages, a stack of 16 MiB.
+  */
+-const IDLE_WORKERS = 2, IDLE_MS = 30000, IDLE_PAGES = 512;
++const IDLE_WORKERS = 4, IDLE_MS = 30000, IDLE_PAGES = 512;
+ 
+ /**
+  * V8 13.6 (Node 24) may free the machine code between wasm and an imported
 @@ -199,6 +199,8 @@ export class ProgServer {
  			wasm_prog_end: (id: number): number => {
  				const s = this.#served.get(id);
@@ -1023,7 +1032,7 @@ index 1b12c4e..356d617 100644
      (local $e i32) (local $all i64) (local $done i64) (local $take i32) (local $r i64)
      (if (call $bad (local.get $out) (i64.const 4)) (then (return (i32.const 21))))
 diff --git a/js/core/prog-worker.ts b/js/core/prog-worker.ts
-index 64105fc..7ecb4bb 100644
+index 64105fc..127dfc2 100644
 --- a/js/core/prog-worker.ts
 +++ b/js/core/prog-worker.ts
 @@ -36,6 +36,7 @@
@@ -1038,7 +1047,7 @@ index 64105fc..7ecb4bb 100644
  export const LINKED = 1, EXITED = 2;
  /** @internal ... its thread died; its last call may still be under way (SMP: the kernel's KW_PROG_DEAD). */
  export const DEAD = 3;
-+/** @internal ... its process became another program by execve(): it only unwinds (the kernel's KW_PROG_UNWINDS). */
++/** @internal ... its process was killed, or became another program by execve(): it only unwinds (the kernel's KW_PROG_UNWINDS). */
 +export const UNWINDS = 4;
  /** @internal The channel's size, and with one CPU where the window's copy is. */
  export const WINDOW = 4096;
@@ -1056,7 +1065,16 @@ index 64105fc..7ecb4bb 100644
  /** @internal The exit status of a program that trapped, as kwwasi's. */
  export const TRAP_STATUS = 134;
  /** At most this much of a trap's message (bytes). */
-@@ -210,7 +217,7 @@ const constant = (value: number | bigint): WebAssembly.Global =>
+@@ -116,6 +123,8 @@ export function writeCall(buffer: ArrayBufferLike, at: number, nr: 64n | 94n, a0
+ export const result = (buffer: ArrayBufferLike, at: number): number => Number(new BigInt64Array(buffer, at + CALL, 8)[7]!);
+ /** @internal */
+ export const NR_write = 64n, NR_exit_group = 94n;
++/** (module (func (export "t") unreachable)) */
++const UNREACHABLE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 7, 5, 1, 1, 116, 0, 0, 10, 5, 1, 3, 0, 0, 11]);
+ /** What the engine throws when its stack ended, for its words. */
+ function stackEnd(): unknown {
+ 	const deeper = (): number => deeper() + 1;
+@@ -210,7 +219,7 @@ const constant = (value: number | bigint): WebAssembly.Global =>
  	new WebAssembly.Global({ value: typeof value === "bigint" ? "i64" : "i32" } as WebAssembly.GlobalDescriptor, value);
  
  /** @internal Run a program to its end. */
@@ -1065,7 +1083,24 @@ index 64105fc..7ecb4bb 100644
  	const { module, memoryType, memory, channel, window, args } = start, { buffer } = memory;
  	const ctl = new Int32Array(buffer, channel, WINDOW >> 2), words = new Int32Array(buffer);
  	const bell = start.bell && new Int32Array(start.bell), gate = start.gate && new Int32Array(start.gate);
-@@ -282,6 +289,96 @@ export function runDirect(start: DirectStart): void {
+@@ -271,8 +280,14 @@ export function runDirect(start: DirectStart): void {
+ 		Atomics.store(ctl, req, n);
+ 		if (last) ended = true;
+ 		ring();
+-		if (last) leaveTo(SHUT);
+-		else answered(n);
++		if (last) return leaveTo(SHUT);
++		answered(n);
++		if (Atomics.load(ctl, state) !== UNWINDS) return;
++		ctl[PAGES >> 2] = progMemory!.buffer.byteLength / 65536;
++		ended = true;
++		leaveTo(SHUT);
++		// A trap and no exception: a C++ program's catch (...) would go on.
++		(new WebAssembly.Instance(new WebAssembly.Module(UNREACHABLE)).exports.t as () => void)();
+ 	};
+ 	/** A call of this file's own (writeCall()); its result. */
+ 	const call = (...args: [nr: 64n | 94n, a0: bigint, a1?: bigint, len?: number]): number => {
+@@ -282,6 +297,90 @@ export function runDirect(start: DirectStart): void {
  		return ended ? 0 : result(buffer, channel);
  	};
  
@@ -1141,12 +1176,6 @@ index 64105fc..7ecb4bb 100644
 +			}
 +			k32[header + 7] = window.pa - (args.pa - ARGS_HEADER);
 +			const n = Number(post(KWPROG_UPCALL));
-+			if (Atomics.load(ctl, state) === UNWINDS) {
-+				ctl[PAGES >> 2] = progMemory!.buffer.byteLength / 65536;
-+				ended = true;
-+				leaveTo(SHUT);
-+				throw new Error("unkernel: the process is another program");
-+			}
 +			const body = n < 0 ? failed(-n) : k8.slice(window.pa, window.pa + n);
 +			leave();
 +			return body;
@@ -1162,7 +1191,7 @@ index 64105fc..7ecb4bb 100644
  	// As the kernel's threads compute it (wasi.ts, cpu.ts), so that no clock is behind another.
  	const originDelta = performance.timeOrigin - start.clocksource.timeOrigin, offset = new Float64Array(start.clocksource.offset);
  	const cpu0 = threadCpuUs?.() ?? 0, time0 = performance.now();
-@@ -290,12 +387,16 @@ export function runDirect(start: DirectStart): void {
+@@ -290,12 +389,16 @@ export function runDirect(start: DirectStart): void {
  		const { table, ...all } = new WebAssembly.Instance(trampModule()).exports;
  		const wasi = Object.fromEntries(Object.entries(wasiImports(new Map(Object.entries(all)))).map(([module, fns]) => [module, Object.fromEntries(fns)]));
  		const imported = memoryType && new WebAssembly.Memory(memoryType);
@@ -1180,7 +1209,7 @@ index 64105fc..7ecb4bb 100644
  			hop: {
  				memory, channel: constant(channel), clock: constant(start.clock),
  				...shimImports({
-@@ -313,7 +414,9 @@ export function runDirect(start: DirectStart): void {
+@@ -313,7 +416,9 @@ export function runDirect(start: DirectStart): void {
  				pa: constant(args.pa), argc: constant(args.argc), argv_len: constant(args.argvLen), envc: constant(args.envc), env_len: constant(args.envLen),
  				cwd: constant(args.cwd),
  			},
