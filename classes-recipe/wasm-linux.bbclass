@@ -11,6 +11,31 @@ WASM_CFLAGS = "-mbulk-memory -D__linux__ -D__unix__ -Dlinux \
                -Werror=implicit-function-declaration"
 WASM_LDFLAGS = "${WASM_SYSROOT}/lib/libc.a -Wl,--entry,_start -Wl,-z,stack-size=1048576"
 
+# C++, with libcxx-wasm: exceptions, but no threads. Such a program has no fork(),
+# and does not go through wasm_finish: Asyncify cannot do exceptions.
+WASM_ZIG_LIB = "${STAGING_LIBDIR_NATIVE}/zig/lib"
+# -I: zig puts its own headers before those of -isystem, and libc++'s wrap them.
+WASM_CXX = "zig c++ -target wasm32-freestanding -nostdinc -nostdinc++ \
+            -I${WASM_ZIG_LIB}/libcxx/include -I${WASM_ZIG_LIB}/libcxxabi/include \
+            -isystem ${WASM_ZIG_LIB}/libunwind/include -isystem ${WASM_ZIG_LIB}/include \
+            -isystem ${WASM_SYSROOT}/include"
+# What zig would tell its libc++ about a musl target. -fhosted: a normal main().
+WASM_CXXFLAGS = "-mbulk-memory -D__linux__ -D__unix__ -Dlinux -D_GNU_SOURCE -DPATH_MAX=4096 -DNAME_MAX=255 \
+                 -fhosted -fwasm-exceptions -mexception-handling \
+                 -ffile-prefix-map=${WORKDIR}=/usr/src \
+                 -D_LIBCPP_ABI_VERSION=1 -D_LIBCPP_ABI_NAMESPACE=__1 \
+                 -D_LIBCPP_HAS_THREADS=1 -D_LIBCPP_HAS_THREAD_API_PTHREAD=1 \
+                 -D_LIBCPP_HAS_THREAD_API_EXTERNAL=0 -D_LIBCPP_HAS_THREAD_API_WIN32=0 \
+                 -D_LIBCPP_HAS_THREAD_API_C11=0 -D_LIBCPP_HAS_MONOTONIC_CLOCK=1 \
+                 -D_LIBCPP_HAS_TERMINAL=1 -D_LIBCPP_HAS_MUSL_LIBC=1 \
+                 -D_LIBCPP_HAS_VENDOR_AVAILABILITY_ANNOTATIONS=0 -D_LIBCPP_HAS_FILESYSTEM=1 \
+                 -D_LIBCPP_HAS_RANDOM_DEVICE=1 -D_LIBCPP_HAS_LOCALIZATION=1 -D_LIBCPP_HAS_UNICODE=1 \
+                 -D_LIBCPP_HAS_WIDE_CHARACTERS=1 -D_LIBCPP_HAS_NO_STD_MODULES \
+                 -D_LIBCPP_HAS_TIME_ZONE_DATABASE=0 -D_LIBCPP_PSTL_BACKEND_SERIAL \
+                 -D_LIBCPP_HARDENING_MODE_DEFAULT=2 -D_LIBCPP_HARDENING_MODE=2 \
+                 -D_LIBCPP_ASSERTION_SEMANTIC_DEFAULT=2 \
+                 -D_LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS -D_LIBCXXABI_DISABLE_VISIBILITY_ANNOTATIONS"
+
 # wasm_finish <program>...: gives it fork() and setjmp() (Asyncify), and optimises.
 wasm_finish() {
     for f in "$@"; do

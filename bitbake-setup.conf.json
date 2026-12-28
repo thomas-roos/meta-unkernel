@@ -171,6 +171,25 @@
                 ]
             },
             {
+                "name": "doom-wasm",
+                "description": "As wasm, plus Doom compiled to WebAssembly: LZDoom (meta-doom) with Freedoom, drawn in software on the page's display",
+                "bb-layers": [
+                    "openembedded-core/meta",
+                    "meta-openembedded/meta-oe",
+                    "meta-doom"
+                ],
+                "bb-layers-file-relative": [
+                    "."
+                ],
+                "oe-fragments": [
+                    "oe-core/yocto/sstate-mirror-cdn",
+                    "oe-core/yocto/root-login-with-empty-password",
+                    "distro/unkernel-wasm",
+                    "machine/unkernel",
+                    "unkernel/doom-wasm"
+                ]
+            },
+            {
                 "name": "tiny",
                 "description": "The smallest: unkernel-image-tiny, a static busybox in an initramfs on a minimal kernel (DISTRO unkernel-tiny)",
                 "bb-layers": [

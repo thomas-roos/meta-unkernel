@@ -257,8 +257,10 @@ Limits:
 
 - `fork()` loads the program's file again. Replace busybox while it runs, and
   the shells and the init that are running can start nothing any more: reboot.
-- No threads, no shared `mmap()`, `long` has 32 bits, and ioctls whose
-  structures hold pointers are not converted.
+- No threads. `mmap()` of a file is a private copy (`MAP_PRIVATE`); `MAP_SHARED`
+  fails with `ENODEV`, and shared anonymous memory is not shared after a
+  `fork()`. `long` has 32 bits, and ioctls whose structures hold pointers are
+  not converted.
 - A signal handler runs at the end of a system call or in a `setjmp()`.
 
 Speed, the same image with busybox for aarch64 (musl too) and for wasm
@@ -284,6 +286,26 @@ Speed, the same image with busybox for aarch64 (musl too) and for wasm
 
 So computing is faster, and what makes many system calls or processes is
 slower: each system call is a round trip between the guest and the host.
+
+### Doom
+
+The configuration `doom-wasm` (fragment `unkernel/doom-wasm`, layer meta-doom)
+adds Doom to that image: `doom` starts LZDoom with Freedoom, both the engine and
+SDL2 compiled to WebAssembly. With the CLI add `--display=640x400`; the page
+shows the display above the terminal.
+
+- LZDoom and not GZDoom, because it can draw in software: WebAssembly programs
+  have no GL here.
+- `wasm-cmake.bbclass` builds CMake projects, C++ included: `libcxx-wasm` has
+  libc++ with WebAssembly's own exceptions. Exceptions and Asyncify exclude each
+  other, so a C++ program has no `fork()`, but `posix_spawn()` works.
+- `libsdl2-wasm` writes the picture to `/dev/fb0` and reads evdev devices.
+- No sound and no threads. The frame limiter and the parallel renderer are off.
+- WASD moves. In the page click the picture to capture the mouse, Esc frees it.
+
+At 640x480 it draws 320 to 450 frames per second with the CLI and 330 to 390 in
+Chrome (2026-12-28, Ryzen 9 9900X, first map, standing still). The image has
+16 MB, with the tests of LZDoom and musl-wasm.
 
 ## Weston and Flutter
 
