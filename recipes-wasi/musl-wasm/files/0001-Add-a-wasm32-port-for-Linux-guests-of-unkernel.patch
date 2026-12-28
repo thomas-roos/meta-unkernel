@@ -44,7 +44,7 @@ Signed-off-by: Thomas Roos <thomas@roosesweb.de>
  src/env/wasm32/__libc_start_main.c   |  52 ++
  src/env/wasm32/__set_thread_area.c   |   7 +
  src/internal/wasm32/posix-proc.h     | 152 ++++++
- src/internal/wasm32/syscall.c        | 914 +++++++++++++++++++++++++++++++++++
+ src/internal/wasm32/syscall.c        | 917 +++++++++++++++++++++++++++++++++++
  src/internal/wasm32/unkernel-linux.h | 100 ++++
  src/internal/wasm32/wasm.h           |  36 ++
  src/process/wasm32/_Fork.c           |  13 +
@@ -56,7 +56,7 @@ Signed-off-by: Thomas Roos <thomas@roosesweb.de>
  src/string/wasm32/memcpy.c           |   2 +
  src/string/wasm32/memmove.c          |   2 +
  src/string/wasm32/memset.c           |   2 +
- 35 files changed, 2377 insertions(+)
+ 35 files changed, 2380 insertions(+)
 
 diff --git a/arch/wasm32/atomic_arch.h b/arch/wasm32/atomic_arch.h
 new file mode 100644
@@ -1089,10 +1089,10 @@ index 0000000..ad7862b
 +#endif
 diff --git a/src/internal/wasm32/syscall.c b/src/internal/wasm32/syscall.c
 new file mode 100644
-index 0000000..3989e9f
+index 0000000..b5c55f2
 --- /dev/null
 +++ b/src/internal/wasm32/syscall.c
-@@ -0,0 +1,914 @@
+@@ -0,0 +1,917 @@
 +/*
 + * Linux's system calls for a WebAssembly program: those that wait for data
 + * (read, write) are WASI's, the others go to the guest's kernel through
@@ -1887,7 +1887,10 @@ index 0000000..3989e9f
 +		long long *ts = P(c);
 +		if (d) memcpy(&blocked, P(d), 8);
 +		if (ts) end = now(1) + ts[0] * 1000000000 + ts[1];
-+		r = deliver() ? -EINTR : wait_poll(P(a), b, ts ? end : 0);
++		/* What is ready counts, also when a handler ran just before: a shell's "read" starts over after EINTR. */
++		int ran = deliver();
++		r = wait_poll(P(a), b, ran ? 1 : ts ? end : 0);
++		if (ran && !r) r = -EINTR;
 +		blocked = old;
 +		return r;
 +	}
