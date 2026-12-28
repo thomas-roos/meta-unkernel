@@ -39,28 +39,32 @@ Signed-off-by: Thomas Roos <thomas@roosesweb.de>
  arch/wasm32/crt_arch.h               |   1 +
  arch/wasm32/kstat.h                  |   0
  arch/wasm32/pthread_arch.h           |   7 +
- arch/wasm32/reloc.h                  |   1 +
+ arch/wasm32/reloc.h                  |   4 +
  arch/wasm32/syscall_arch.h           |  17 +
  configure                            |   1 +
+ crt/wasm32/main3.c                   |   9 +
  src/env/wasm32/__init_tls.c          |  30 ++
  src/env/wasm32/__libc_start_main.c   |  53 ++
+ src/env/wasm32/__main_argc_argv.c    |   8 +
  src/env/wasm32/__set_thread_area.c   |   7 +
  src/internal/wasm32/posix-proc.h     | 152 ++++++
- src/internal/wasm32/syscall.c        | 952 +++++++++++++++++++++++++++++++++++
+ src/internal/wasm32/syscall.c        | 965 +++++++++++++++++++++++++++++++++++
  src/internal/wasm32/unkernel-linux.h | 100 ++++
  src/internal/wasm32/wasm.h           |  45 ++
  src/misc/wasm32/syscall.c            |  19 +
  src/process/wasm32/_Fork.c           |  13 +
- src/process/wasm32/posix_spawn.c     |  82 +++
+ src/process/wasm32/posix_spawn.c     |  58 +++
+ src/process/wasm32/posix_spawnp.c    |  31 ++
  src/process/wasm32/vfork.c           |   7 +
- src/setjmp/wasm32/setjmp.c           | 336 +++++++++++++
+ src/setjmp/wasm32/setjmp.c           | 336 ++++++++++++
  src/setjmp/wasm32/unwind.c           |  40 ++
  src/signal/wasm32/siglongjmp.c       |   8 +
  src/signal/wasm32/sigsetjmp.c        |   1 +
  src/string/wasm32/memcpy.c           |   2 +
  src/string/wasm32/memmove.c          |   2 +
  src/string/wasm32/memset.c           |   2 +
- 37 files changed, 2499 insertions(+)
+ src/thread/wasm32/pthread_cancel.c   |  17 +
+ 41 files changed, 2556 insertions(+)
 
 diff --git a/arch/wasm32/atomic_arch.h b/arch/wasm32/atomic_arch.h
 new file mode 100644
@@ -786,11 +790,14 @@ index 0000000..bbcd404
 +#define MC_PC __gregs[0]
 diff --git a/arch/wasm32/reloc.h b/arch/wasm32/reloc.h
 new file mode 100644
-index 0000000..91b4840
+index 0000000..4058a5c
 --- /dev/null
 +++ b/arch/wasm32/reloc.h
-@@ -0,0 +1 @@
+@@ -0,0 +1,4 @@
 +#define LDSO_ARCH "wasm32"
++
++/* For __unmapself(), a detached thread's end: there are no threads. */
++#define CRTJMP(pc,sp) __builtin_trap()
 diff --git a/arch/wasm32/syscall_arch.h b/arch/wasm32/syscall_arch.h
 new file mode 100644
 index 0000000..3df1372
@@ -826,6 +833,21 @@ index bc9fbe4..3672d52 100755
  sh[1-9bel-]*|sh|superh*) ARCH=sh ;;
  s390x*) ARCH=s390x ;;
  unknown) fail "$0: unable to detect target arch; try $0 --target=..." ;;
+diff --git a/crt/wasm32/main3.c b/crt/wasm32/main3.c
+new file mode 100644
+index 0000000..f45499e
+--- /dev/null
++++ b/crt/wasm32/main3.c
+@@ -0,0 +1,9 @@
++/* Linked by wasm32's clang (meta-unkernel's clang-cross) if main() has an envp:
++ * a call in WebAssembly must have the arguments that the function has. */
++extern char **__environ;
++int main(int, char **, char **);
++
++int __main_argc_argv(int argc, char **argv)
++{
++	return main(argc, argv, __environ);
++}
 diff --git a/src/env/wasm32/__init_tls.c b/src/env/wasm32/__init_tls.c
 new file mode 100644
 index 0000000..27bee10
@@ -864,7 +886,7 @@ index 0000000..27bee10
 +}
 diff --git a/src/env/wasm32/__libc_start_main.c b/src/env/wasm32/__libc_start_main.c
 new file mode 100644
-index 0000000..541d219
+index 0000000..398847e
 --- /dev/null
 +++ b/src/env/wasm32/__libc_start_main.c
 @@ -0,0 +1,53 @@
@@ -883,8 +905,8 @@ index 0000000..541d219
 +static int status;
 +
 +void __wasm_call_ctors(void);
-+/* Not renamed by clang with -ffreestanding, which programs are built with too. Must have both arguments. */
-+int main(int, char **);
++/* clang's name for a main() with two arguments. The others: __main_argc_argv.c. */
++int __main_argc_argv(int, char **);
 +
 +/* Returns, and with it _start() goes on: the compiler must not see an exit() here (__wasm_drive()). */
 +static __attribute__((__noinline__)) int run(double unused)
@@ -911,7 +933,7 @@ index 0000000..541d219
 +	/* WASI's "/": the paths here are Linux's, and 3 is the program's to use. */
 +	__syscall(SYS_close, 3);
 +	__wasm_call_ctors();
-+	status = main(argc, v);
++	status = __main_argc_argv(argc, v);
 +	return 0;
 +}
 +
@@ -920,6 +942,20 @@ index 0000000..541d219
 +	if (__wasm_drive) __wasm_drive(run);
 +	else run(0);
 +	exit(status);
++}
+diff --git a/src/env/wasm32/__main_argc_argv.c b/src/env/wasm32/__main_argc_argv.c
+new file mode 100644
+index 0000000..803a106
+--- /dev/null
++++ b/src/env/wasm32/__main_argc_argv.c
+@@ -0,0 +1,8 @@
++/* For a program without it: with a main(void), to which clang adds the arguments,
++ * or built with -ffreestanding, where main() keeps its name. */
++int main(int, char **);
++
++int __main_argc_argv(int argc, char **argv)
++{
++	return main(argc, argv);
 +}
 diff --git a/src/env/wasm32/__set_thread_area.c b/src/env/wasm32/__set_thread_area.c
 new file mode 100644
@@ -1094,10 +1130,10 @@ index 0000000..ad7862b
 +#endif
 diff --git a/src/internal/wasm32/syscall.c b/src/internal/wasm32/syscall.c
 new file mode 100644
-index 0000000..88335f6
+index 0000000..6b6cef0
 --- /dev/null
 +++ b/src/internal/wasm32/syscall.c
-@@ -0,0 +1,952 @@
+@@ -0,0 +1,965 @@
 +/*
 + * Linux's system calls for a WebAssembly program: those that wait for data
 + * (read, write) are WASI's, the others go to the guest's kernel through
@@ -1692,9 +1728,17 @@ index 0000000..88335f6
 +}
 +
 +uint32_t __wasm_cloexec[WASM_FDS / 32];
++/* From HELPER_FD on they are the host's helper's, kwwasi's, but for those the program opened there. */
++#define HELPER_FD 512
++static uint32_t opened[WASM_FDS / 32];
++static int foreign(arg fd)
++{
++	return fd >= HELPER_FD && fd < WASM_FDS && !(opened[fd / 32] >> fd % 32 & 1);
++}
 +static long mark(long fd, int on)
 +{
 +	if (fd >= 0 && fd < WASM_FDS) {
++		opened[fd / 32] |= 1u << fd % 32;
 +		if (on) __wasm_cloexec[fd / 32] |= 1u << fd % 32;
 +		else __wasm_cloexec[fd / 32] &= ~(1u << fd % 32);
 +	}
@@ -1775,10 +1819,14 @@ index 0000000..88335f6
 +	case SYS_pwrite64: return io(nr, a, &(struct wasi_iovec){ P(b), c }, 1, d);
 +	case SYS__llseek: return -__wasm_errno(__wasi_fd_seek(a, b << 32 | (uint32_t)c, e, P(d)));
 +
-+	case SYS_close: return mark(a, 0), LINUX(nr, a);
++	case SYS_close:
++		/* A program that closes all it does not know, as Python's subprocess. */
++		if (foreign(a)) return -EBADF;
++		mark(a, 0);
++		if (a >= 0 && a < WASM_FDS) opened[a / 32] &= ~(1u << a % 32);
++		return LINUX(nr, a);
 +	case SYS_close_range: {
-+		/* From 512 on they are the host's helper's, kwwasi's. */
-+		uint32_t first = a, last = (uint32_t)b < 511 ? b : 511;
++		uint32_t first = a, last = (uint32_t)b < HELPER_FD ? b : HELPER_FD - 1;
 +
 +		if (first > (uint32_t)b) return -EINVAL;
 +		if (first > last) return 0;
@@ -1808,6 +1856,7 @@ index 0000000..88335f6
 +		if (b == F_GETLK || b == F_OFD_GETLK) return ul_call(nr, ul_imm(a), ul_imm(b), ul_inout(P(c), 32));
 +		if (b == F_SETLK || b == F_SETLKW || b == F_OFD_SETLK || b == F_OFD_SETLKW)
 +			return ul_call(nr, ul_imm(a), ul_imm(b), ul_in(P(c), 32));
++		if (b == F_SETFD && foreign(a)) return -EBADF;
 +		r = ul_call(nr, ul_imm(a), ul_imm(b), ul_imm((long)c));
 +		if (r >= 0 && b == F_SETFD) mark(a, c & FD_CLOEXEC);
 +		if (b == F_DUPFD || b == F_DUPFD_CLOEXEC) mark(r, b == F_DUPFD_CLOEXEC);
@@ -2253,10 +2302,10 @@ index 0000000..2d23300
 +}
 diff --git a/src/process/wasm32/posix_spawn.c b/src/process/wasm32/posix_spawn.c
 new file mode 100644
-index 0000000..239ea7a
+index 0000000..2bc7fb8
 --- /dev/null
 +++ b/src/process/wasm32/posix_spawn.c
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,58 @@
 +#define _GNU_SOURCE
 +#include <spawn.h>
 +#include <errno.h>
@@ -2315,7 +2364,20 @@ index 0000000..239ea7a
 +	if (res) *res = pid;
 +	return 0;
 +}
+diff --git a/src/process/wasm32/posix_spawnp.c b/src/process/wasm32/posix_spawnp.c
+new file mode 100644
+index 0000000..cb1d60b
+--- /dev/null
++++ b/src/process/wasm32/posix_spawnp.c
+@@ -0,0 +1,31 @@
++#define _GNU_SOURCE
++#include <spawn.h>
++#include <errno.h>
++#include <limits.h>
++#include <string.h>
++#include <stdlib.h>
 +
++/* The kernel starts a path, so the search is here. */
 +int posix_spawnp(pid_t *restrict res, const char *restrict file,
 +	const posix_spawn_file_actions_t *fa, const posix_spawnattr_t *restrict attr,
 +	char *const argv[restrict], char *const envp[restrict])
@@ -2785,3 +2847,26 @@ index 0000000..c06afb4
 @@ -0,0 +1,2 @@
 +#include <string.h>
 +void *memset(void *d, int c, size_t n) { return __builtin_memset(d, c, n); }
+diff --git a/src/thread/wasm32/pthread_cancel.c b/src/thread/wasm32/pthread_cancel.c
+new file mode 100644
+index 0000000..b33ec78
+--- /dev/null
++++ b/src/thread/wasm32/pthread_cancel.c
+@@ -0,0 +1,17 @@
++#define _GNU_SOURCE
++#include "pthread_impl.h"
++
++/* There are no other threads, pthread_create() fails: what is left is a thread that cancels itself. */
++int pthread_cancel(pthread_t t)
++{
++	if (t != __pthread_self()) return ESRCH;
++	if (t->canceldisable == PTHREAD_CANCEL_ENABLE && t->cancelasync) pthread_exit(PTHREAD_CANCELED);
++	a_store(&t->cancel, 1);
++	return 0;
++}
++
++void __testcancel(void)
++{
++	pthread_t self = __pthread_self();
++	if (self->cancel && !self->canceldisable) pthread_exit(PTHREAD_CANCELED);
++}
