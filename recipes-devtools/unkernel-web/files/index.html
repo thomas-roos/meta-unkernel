@@ -244,7 +244,7 @@ async function boot() {
       : { width: +form.display.value.split("x")[0], height: +form.display.value.split("x")[1] },
     onDisplay: (mode) => {
       screen.hidden = !mode;
-      if (mode) { screen.width = mode.width; screen.height = mode.height; screen.focus(); } else term.focus();
+      if (mode) { screen.width = mode.width; screen.height = mode.height; screen.focus(); } else { document.exitPointerLock(); term.focus(); }
       fit.fit();
     },
     // A published image's name pins its build, so its ranges need only match
@@ -294,12 +294,24 @@ async function boot() {
   };
   screen.onkeydown = key(true);
   screen.onkeyup = key(false);
-  // ponytail: the absolute pointer (tablet) only; add the relative mouse
-  // (pointer lock) when a demo needs it.
-  screen.onpointermove = (e) => vm.evdev.moveTo(e.offsetX / screen.clientWidth, e.offsetY / screen.clientHeight);
-  const button = (down) => (e) => { screen.focus(); vm.evdev.tabletButton(domButtonToLinux(e.button) ?? BTN_LEFT, down); };
-  screen.onpointerdown = button(true);
-  screen.onpointerup = button(false);
+  // A desktop reads the absolute pointer (tablet). A program that opens only the
+  // relative mouse is a game (try: doom): a click captures the pointer, Esc frees it.
+  const game = () => vm.evdev.mouseOpen && !vm.evdev.tabletOpen;
+  screen.onpointermove = (e) => {
+    if (!game()) vm.evdev.moveTo(e.offsetX / screen.clientWidth, e.offsetY / screen.clientHeight);
+    else if (document.pointerLockElement === screen) vm.evdev.move(e.movementX, e.movementY);
+  };
+  const button = (down) => (e) => {
+    const code = domButtonToLinux(e.button) ?? BTN_LEFT;
+    screen.focus();
+    if (!game()) vm.evdev.tabletButton(code, down);
+    else if (document.pointerLockElement === screen) vm.evdev.button(code, down);
+    else if (down) screen.requestPointerLock()?.catch?.(() => {});
+  };
+  // Not pointerdown: it comes only for the first of several buttons.
+  screen.onmousedown = button(true);
+  screen.onmouseup = button(false);
+  screen.oncontextmenu = (e) => e.preventDefault();
   addEventListener("resize", () => { fit.fit(); vm.resize(term.cols, term.rows); });
   vm.exited.then(({ kind }) => { status.textContent = `The machine stopped (${kind}). Reload to boot again.`; });
   term.focus();
