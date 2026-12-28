@@ -208,6 +208,23 @@ in its name and `image.txt` names it; the page reads that, and checks the
 image's ranges by size only (GitHub Pages' edge nodes serve one file with
 ETags a second apart, unkernel#239).
 
+## User space in WebAssembly
+
+User space is aarch64 code on unkernel's JIT, but the guest also runs
+`wasm32-wasi` programs, directly on the engine of the browser or Node.js. To
+the guest they are ordinary processes. `wasi-hello` (in `unkernel-image-demo`)
+is the first one built here, with Zig's clang and wasi-libc:
+
+```sh
+wasi-hello        # Hello from WebAssembly, on ID=...
+```
+
+The web page serves these programs; the CLI needs `--wasi`, without which they
+exit with 126. WASI has no `fork()`, `exec()`, file `mmap()` or signal
+handlers, and each file call is a round trip to the host. So it suits programs
+that compute; init, shells and daemons stay aarch64. See
+[unkernel's docs](https://unkernel.dev/sdk/wasi).
+
 ## Tiny
 
 `DISTRO = "unkernel-tiny"` boots to a shell from about 1.3 MB of compressed

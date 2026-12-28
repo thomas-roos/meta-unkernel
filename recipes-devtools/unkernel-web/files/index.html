@@ -54,7 +54,7 @@
 <canvas id="screen" tabindex="0" hidden></canvas>
 <div id="term"></div>
 <script type="module">
-import { BTN_LEFT, createKernel, domButtonToLinux, domCodeToLinux, resetDataDisk } from "./unkernel/web.mjs";
+import { BTN_LEFT, createKernel, domButtonToLinux, domCodeToLinux, resetDataDisk, serveWasiPrograms } from "./unkernel/web.mjs";
 const { Terminal } = window, { FitAddon } = window.FitAddon;
 const params = new URLSearchParams(location.search);
 // The image: ?image=<url>; else the one image.txt names (scripts/publish-pages.sh
@@ -269,6 +269,8 @@ async function boot() {
       }
     },
   });
+  // Run the guest's wasm32-wasi programs on this browser's engine (try: wasi-hello).
+  serveWasiPrograms(vm.vsock);
   status.textContent = `Booting on ${cpus} CPU${cpus > 1 ? "s" : ""}` +
     (persist ? ", changes kept in this browser" : ", changes in memory only") +
     (folder ? `, ${folder.name} at ${form.mnt.value}` : "") + "...";
