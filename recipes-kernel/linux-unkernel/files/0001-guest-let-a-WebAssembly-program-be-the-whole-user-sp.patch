@@ -15,8 +15,8 @@ Signed-off-by: Thomas Roos <thomas@roosesweb.de>
 ---
  guest/base/initramfs/init       |   7 ++
  guest/base/rootfs/usr/lib/kw/rc |   2 +-
- guest/src/kwwasi.c              | 158 ++++++++++++++++++++++++++++++++++++++--
- 3 files changed, 161 insertions(+), 6 deletions(-)
+ guest/src/kwwasi.c              | 162 ++++++++++++++++++++++++++++++++++++++--
+ 3 files changed, 165 insertions(+), 6 deletions(-)
 
 diff --git a/guest/base/initramfs/init b/guest/base/initramfs/init
 index 8510b8d..aca4fe9 100755
@@ -50,7 +50,7 @@ index 31d8e86..7d471a0 100755
  dev() {
  	g=$1 m=$2
 diff --git a/guest/src/kwwasi.c b/guest/src/kwwasi.c
-index 66cfbf6..022a2bf 100644
+index 66cfbf6..725cd08 100644
 --- a/guest/src/kwwasi.c
 +++ b/guest/src/kwwasi.c
 @@ -106,11 +106,14 @@
@@ -79,7 +79,7 @@ index 66cfbf6..022a2bf 100644
  #include <netinet/in.h>
  #include <poll.h>
  #include <pthread.h>
-@@ -293,6 +297,7 @@
+@@ -293,9 +297,11 @@
  #include <stdio.h>
  #include <stdlib.h>
  #include <string.h>
@@ -87,7 +87,11 @@ index 66cfbf6..022a2bf 100644
  #include <sys/epoll.h>
  #include <sys/eventfd.h>
  #include <sys/file.h>
-@@ -1164,6 +1169,8 @@ static int resolve(int dirfd, const char *path, int creating)
++#include <linux/input.h>
+ #include <sys/ioctl.h>
+ #include <sys/socket.h>
+ #include <sys/stat.h>
+@@ -1164,6 +1170,8 @@ static int resolve(int dirfd, const char *path, int creating)
  }
  
  static int spawn_thread(uint32_t arg, int *tid);
@@ -96,7 +100,7 @@ index 66cfbf6..022a2bf 100644
  static int high(int fd, int at);
  
  /*
-@@ -1234,9 +1241,18 @@ static const struct syscall_rule {
+@@ -1234,9 +1242,18 @@ static const struct syscall_rule {
  	{ SYS_getrusage, 2, 0, ANY, { I, OUT(144) } },
  	{ SYS_prlimit64, 4, 0, ANY, { I, I, NUL, OUT(16) } }, /* reads only: this process needs its own limits */
  	{ SYS_times, 1, 0, ANY, { OUT(32) } },
@@ -115,7 +119,7 @@ index 66cfbf6..022a2bf 100644
  	/* Others. */
  	{ SYS_kill, 2, 0, ANY, { I, I } },
  	{ SYS_wait4, 4, 0, ANY, { I, OUT(4), I, OUT(144) } },
-@@ -1245,6 +1261,16 @@ static const struct syscall_rule {
+@@ -1245,6 +1262,16 @@ static const struct syscall_rule {
  	/* The system. */
  	{ SYS_uname, 1, 0, ANY, { OUT(390) } },
  	{ SYS_sysinfo, 1, 0, ANY, { OUT(112) } },
@@ -132,7 +136,7 @@ index 66cfbf6..022a2bf 100644
  	{ SYS_sched_getaffinity, 3, 1, ANY, { I, I, OUTN(1, 1) } },
  	/* Descriptors. */
  	{ SYS_close, 1, 0, ANY, { F } },
-@@ -1286,11 +1312,33 @@ static const struct syscall_rule {
+@@ -1286,11 +1313,36 @@ static const struct syscall_rule {
  	{ SYS_ioctl, 3, 0, TIOCGPGRP, { F, I, OUT(4) } },
  	{ SYS_ioctl, 3, 0, TIOCSPGRP, { F, I, IN(4) } },
  	{ SYS_ioctl, 3, 0, TIOCSCTTY, { F, I, I } },
@@ -141,6 +145,9 @@ index 66cfbf6..022a2bf 100644
  	{ SYS_ioctl, 3, 0, TIOCGPTN, { F, I, OUT(4) } },
  	{ SYS_ioctl, 3, 0, TIOCSPTLCK, { F, I, IN(4) } },
  	{ SYS_ioctl, 3, 0, FIONREAD, { F, I, OUT(4) } },
++	/* evdev, with the sizes SDL2 asks for: which axes a mouse has, and the keys that are down. */
++	{ SYS_ioctl, 3, 0, EVIOCGBIT(EV_REL, 4), { F, I, OUT(4) } },
++	{ SYS_ioctl, 3, 0, EVIOCGKEY(96), { F, I, OUT(96) } },
  	{ SYS_ioctl, 3, 0, FIONBIO, { F, I, IN(4) } },
  	{ SYS_ioctl, 3, 0, SIOCGIFINDEX, { F, I, INOUT(40) } },
 +	{ SYS_ioctl, 3, 0, SIOCGIFFLAGS, { F, I, INOUT(40) } },
@@ -166,7 +173,7 @@ index 66cfbf6..022a2bf 100644
  	/* Files, where WASI has no call or says less (st_mode, modes, a FIFO, the cwd). */
  	{ SYS_openat, 4, 0, ANY, { F, S, I, I } },
  	{ SYS_fstat, 2, 0, ANY, { F, OUT(128) } },
-@@ -1305,6 +1353,22 @@ static const struct syscall_rule {
+@@ -1305,6 +1357,22 @@ static const struct syscall_rule {
  	{ SYS_fchown, 3, 0, ANY, { F, I, I } },
  	{ SYS_fchownat, 5, 0, ANY, { F, S, I, I, I } },
  	{ SYS_mknodat, 4, 0, ANY, { F, S, I, I } },
@@ -189,7 +196,7 @@ index 66cfbf6..022a2bf 100644
  	{ SYS_inotify_init1, 1, 0, ANY, { I } },
  	{ SYS_inotify_add_watch, 3, 0, ANY, { F, S, I } },
  	{ SYS_inotify_rm_watch, 2, 0, ANY, { F, I } },
-@@ -1454,6 +1518,37 @@ static long do_connect(int fd, const void *addr, socklen_t n)
+@@ -1454,6 +1522,37 @@ static long do_connect(int fd, const void *addr, socklen_t n)
  	return -err;
  }
  
@@ -227,7 +234,7 @@ index 66cfbf6..022a2bf 100644
  /*
   * wait4() that waits in wait_fds(): a child's end writes sig_ev (SIGCHLD),
   * which the program's own thread watches; others look again every 20 ms.
-@@ -1776,6 +1871,32 @@ static int do_syscall(struct req *r, struct buf *out)
+@@ -1776,6 +1875,32 @@ static int do_syscall(struct req *r, struct buf *out)
  		free(pf);
  		break;
  	}
@@ -260,7 +267,7 @@ index 66cfbf6..022a2bf 100644
  	case SYS_epoll_pwait:
  		ret = do_epoll_pwait(fd, p[1], (int)v[2], (int)v[3]);
  		break;
-@@ -1853,6 +1974,13 @@ static int do_syscall(struct req *r, struct buf *out)
+@@ -1853,6 +1978,13 @@ static int do_syscall(struct req *r, struct buf *out)
  	default:
  		ret = raw(syscall(nr, v[0], v[1], v[2], v[3], v[4], v[5]));
  	}
@@ -274,7 +281,7 @@ index 66cfbf6..022a2bf 100644
  	if (nr == SYS_close || nr == SYS_dup3)
  		forget_kind((int)v[nr == SYS_dup3]);
  	if (ret < 0)
-@@ -2126,6 +2254,16 @@ static void extend(void)
+@@ -2126,6 +2258,16 @@ static void extend(void)
  
  	sig_ev = high(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), 540);
  	own[sig_ev] = 1;
@@ -291,7 +298,7 @@ index 66cfbf6..022a2bf 100644
  	extended = 1;
  	virt_fd = -1;
  	if (dup3(root_fd, 3, O_CLOEXEC) < 0)
-@@ -2577,6 +2715,7 @@ static int high(int fd, int at)
+@@ -2577,6 +2719,7 @@ static int high(int fd, int at)
  /* Descriptor 3, the program's "/", and how its paths are resolved (the top, resolve()). */
  static void preopen(void)
  {
@@ -299,7 +306,7 @@ index 66cfbf6..022a2bf 100644
  	const char *mode = getenv("KWWASI_CWD");
  	struct stat c, r;
  	char cwd[4096];
-@@ -2604,6 +2743,11 @@ static void preopen(void)
+@@ -2604,6 +2747,11 @@ static void preopen(void)
  	if (dup3(fd, 3, O_CLOEXEC) < 0)
  		die("dup3");
  	close(fd);
@@ -311,7 +318,7 @@ index 66cfbf6..022a2bf 100644
  }
  
  /* A listening TCP socket for "ADDR:PORT" (KWWASI_TCPLISTEN, the top); -1 with errno (EINVAL: not ADDR:PORT). */
-@@ -2853,10 +2997,14 @@ int main(int argc, char **argv)
+@@ -2853,10 +3001,14 @@ int main(int argc, char **argv)
  	char cwd[4096];
  
  	if (argc < 3) {
