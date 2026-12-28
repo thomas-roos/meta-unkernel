@@ -8,7 +8,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -201,6 +203,29 @@ static void handlers(void)
 	check("fork() in a handler ends the program", WIFSIGNALED(n) && WTERMSIG(n) == SIGABRT);
 }
 
+static void processes(void)
+{
+	char name[16] = "";
+	struct pollfd p = { .events = POLLIN };
+	pid_t pid;
+	int fd = dup(1);
+
+	prctl(PR_SET_NAME, "a-name-longer-than-15");
+	pid = fork();
+	if (!pid) {
+		prctl(PR_GET_NAME, name);
+		usleep(20000);
+		_exit(strcmp(name, "a-name-longer-t") != 0);
+	}
+	p.fd = syscall(SYS_pidfd_open, pid, 0);
+	check("a pidfd of a child", p.fd >= 0 && poll(&p, 1, 5000) == 1);
+	check("a child has the name its parent set", end_of(pid) == 0);
+	close(p.fd);
+	/* What kwwasi has open stays, and the program goes on. */
+	check("close_range()", !syscall(SYS_close_range, fd, ~0U, 0) && fcntl(fd, F_GETFD) == -1 &&
+	      errno == EBADF && fcntl(1, F_GETFD) == 0);
+}
+
 int main(void)
 {
 	pid_t pid;
@@ -210,6 +235,7 @@ int main(void)
 	between();
 	files();
 	handlers();
+	processes();
 	check("system()", WEXITSTATUS(system("exit 5")) == 5);
 	pid = fork();
 	if (!pid)

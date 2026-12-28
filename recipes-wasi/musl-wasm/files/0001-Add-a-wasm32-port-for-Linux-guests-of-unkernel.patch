@@ -46,11 +46,12 @@ Signed-off-by: Thomas Roos <thomas@roosesweb.de>
  src/env/wasm32/__libc_start_main.c   |  53 ++
  src/env/wasm32/__set_thread_area.c   |   7 +
  src/internal/wasm32/posix-proc.h     | 152 ++++++
- src/internal/wasm32/syscall.c        | 921 +++++++++++++++++++++++++++++++++++
+ src/internal/wasm32/syscall.c        | 952 +++++++++++++++++++++++++++++++++++
  src/internal/wasm32/unkernel-linux.h | 100 ++++
  src/internal/wasm32/wasm.h           |  45 ++
+ src/misc/wasm32/syscall.c            |  19 +
  src/process/wasm32/_Fork.c           |  13 +
- src/process/wasm32/posix_spawn.c     |  82 ++++
+ src/process/wasm32/posix_spawn.c     |  82 +++
  src/process/wasm32/vfork.c           |   7 +
  src/setjmp/wasm32/setjmp.c           | 336 +++++++++++++
  src/setjmp/wasm32/unwind.c           |  40 ++
@@ -59,7 +60,7 @@ Signed-off-by: Thomas Roos <thomas@roosesweb.de>
  src/string/wasm32/memcpy.c           |   2 +
  src/string/wasm32/memmove.c          |   2 +
  src/string/wasm32/memset.c           |   2 +
- 36 files changed, 2449 insertions(+)
+ 37 files changed, 2499 insertions(+)
 
 diff --git a/arch/wasm32/atomic_arch.h b/arch/wasm32/atomic_arch.h
 new file mode 100644
@@ -1093,10 +1094,10 @@ index 0000000..ad7862b
 +#endif
 diff --git a/src/internal/wasm32/syscall.c b/src/internal/wasm32/syscall.c
 new file mode 100644
-index 0000000..27e8f24
+index 0000000..88335f6
 --- /dev/null
 +++ b/src/internal/wasm32/syscall.c
-@@ -0,0 +1,921 @@
+@@ -0,0 +1,952 @@
 +/*
 + * Linux's system calls for a WebAssembly program: those that wait for data
 + * (read, write) are WASI's, the others go to the guest's kernel through
@@ -1202,6 +1203,7 @@ index 0000000..27e8f24
 +	{ SYS_syncfs, 1, { { I } } },
 +	{ SYS_timerfd_create, 2, { { I }, { I } } },
 +	{ SYS_eventfd2, 2, { { I }, { I } } },
++	{ SYS_pidfd_open, 2, { { I }, { I } } },
 +	{ SYS_setpriority, 3, { { I }, { I }, { I } } },
 +	{ SYS_getpriority, 2, { { I }, { I } } },
 +	{ SYS_reboot, 4, { { I }, { I }, { I }, { I } } },
@@ -1579,6 +1581,7 @@ index 0000000..27e8f24
 +	switch (cmd) {
 +	case TCGETS: how = UL_OUT, size = 36; break;
 +	case TCSETS: case TCSETSW: case TCSETSF: how = UL_IN, size = 36; break;
++	case 0x7b9: /* IOCTL_VM_SOCKETS_GET_LOCAL_CID, _IO() */
 +	case TIOCGPGRP: case FIONREAD: how = UL_OUT, size = 4; break;
 +	case TIOCSPGRP: case FIONBIO: how = UL_IN, size = 4; break;
 +	case TIOCGWINSZ: how = UL_OUT, size = 8; break;
@@ -1723,8 +1726,10 @@ index 0000000..27e8f24
 +	return path;
 +}
 +
++static char name[16]; /* by prctl() */
 +void __wasm_after_fork(void)
 +{
++	if (*name) __wasm_syscall(SYS_prctl, PR_SET_NAME, (uint32_t)name, 0, 0, 0, 0);
 +	pid = 0;
 +	taken = 0;
 +	alarm_at = alarm_every = 0;
@@ -1771,11 +1776,28 @@ index 0000000..27e8f24
 +	case SYS__llseek: return -__wasm_errno(__wasi_fd_seek(a, b << 32 | (uint32_t)c, e, P(d)));
 +
 +	case SYS_close: return mark(a, 0), LINUX(nr, a);
++	case SYS_close_range: {
++		/* From 512 on they are the host's helper's, kwwasi's. */
++		uint32_t first = a, last = (uint32_t)b < 511 ? b : 511;
++
++		if (first > (uint32_t)b) return -EINVAL;
++		if (first > last) return 0;
++		r = ul_call(nr, ul_imm(first), ul_imm(last), ul_imm(c));
++		if (r == -ENOSYS && !(c & ~4)) { /* kwwasi does not pass it on */
++			for (uint32_t i = first; i <= last; i++)
++				if (c) ul_call(SYS_fcntl64, ul_imm(i), ul_imm(F_SETFD), ul_imm(FD_CLOEXEC));
++				else ul_call(SYS_close, ul_imm(i));
++			r = 0;
++		}
++		for (uint32_t i = first; !r && i <= last; i++) mark(i, c & 4 /* CLOSE_RANGE_CLOEXEC */);
++		return r;
++	}
 +	case SYS_openat: return mark(LINUX(nr, a, b, c, d), c & O_CLOEXEC);
 +	case SYS_socket: return mark(LINUX(nr, a, b, c), b & SOCK_CLOEXEC);
 +	case SYS_dup3: return mark(LINUX(nr, a, b, c), c & O_CLOEXEC);
 +	case SYS_epoll_create1:
 +	case SYS_inotify_init1: return mark(LINUX(nr, a), a & O_CLOEXEC);
++	case SYS_pidfd_open: return mark(LINUX(nr, a, b), 1); /* always */
 +	case SYS_timerfd_create:
 +	case SYS_eventfd2: return mark(LINUX(nr, a, b), b & O_CLOEXEC);
 +	case SYS_pipe2:
@@ -1804,8 +1826,18 @@ index 0000000..27e8f24
 +	case SYS_set_tid_address:
 +	case SYS_getpid: return pid ? pid : (pid = ul_syscall(SYS_getpid, 0, 0));
 +	case SYS_prctl:
-+		if (a != PR_GET_NAME) return a == PR_SET_NAME ? 0 : -EINVAL;
-+		strlcpy(P(b), __progname, 16);
++		if (a != PR_GET_NAME && a != PR_SET_NAME) return -EINVAL;
++		/* The process is the kernel's, and it has the name. */
++		r = LINUX(SYS_openat, AT_FDCWD, (long)"/proc/self/comm", a == PR_GET_NAME ? O_RDONLY : O_WRONLY);
++		if (r < 0) return r;
++		if (a == PR_SET_NAME) {
++			if (P(b) != name) strlcpy(name, P(b), sizeof(name));
++			io(SYS_write, r, &(struct wasi_iovec){ name, strlen(name) }, 1, 0);
++		} else {
++			long n = io(SYS_read, r, &(struct wasi_iovec){ P(b), 16 }, 1, 0);
++			((char *)P(b))[n > 0 ? n - 1 : 0] = 0;
++		}
++		LINUX(SYS_close, r);
 +		return 0;
 +
 +	case SYS_clock_gettime64: {
@@ -2175,6 +2207,31 @@ index 0000000..efab889
 +/* How many signal handlers run: fork() and setjmp() cannot save the stack below one. */
 +extern hidden int __wasm_handlers;
 +#endif
+diff --git a/src/misc/wasm32/syscall.c b/src/misc/wasm32/syscall.c
+new file mode 100644
+index 0000000..927f0d8
+--- /dev/null
++++ b/src/misc/wasm32/syscall.c
+@@ -0,0 +1,19 @@
++#define _BSD_SOURCE
++#include <unistd.h>
++#include "syscall.h"
++#include <stdarg.h>
++
++#undef syscall
++
++/* The callers pass int, long and pointers, 32 bits each, and syscall_arg_t
++ * has 64: the generic one would read two arguments as one. */
++long syscall(long n, ...)
++{
++	va_list ap;
++	long a[6];
++
++	va_start(ap, n);
++	for (int i = 0; i < 6; i++) a[i] = va_arg(ap, long);
++	va_end(ap);
++	return __syscall_ret(__syscall(n, a[0], a[1], a[2], a[3], a[4], a[5]));
++}
 diff --git a/src/process/wasm32/_Fork.c b/src/process/wasm32/_Fork.c
 new file mode 100644
 index 0000000..2d23300
