@@ -243,19 +243,21 @@ Root is `su` (empty password), as there is no sudo.
 
 How it works:
 
-- busybox is oe-core's, source and configuration unchanged, compiled against
+- busybox is oe-core's, compiled against
   `musl-wasm`: oe-core's musl with a wasm32 port, whose system calls go to the
   guest's kernel through unkernel's import modules. `wasm-linux.bbclass` has
   the compiler settings, for other programs.
 - `fork()` and `setjmp()`: Binaryen's Asyncify unwinds the stack into memory;
   the child is a new instance of the program that gets the parent's memory
-  through a pipe.
-- Three patches for unkernel (`recipes-kernel/linux-unkernel/files`): more
-  allowed system calls for kwwasi, `execve()` among them, and the host keeps a
-  program's worker after an `execve()`. The third passes a program's system
-  calls through memory that kwwasi and its worker share (`/dev/kwshm`, `shm` in
-  the page): about 2 µs a call and not 25. It needs 2 CPUs or more, starts
-  after a program's 16th call and takes up to 128 kB at a time.
+  through a pipe. Asyncify makes code two to three times slower, so only the
+  functions that can be below a `fork()` or `setjmp()` go through it
+  (`wasm-asyncify-list.py`). busybox's shell starts commands with
+  `posix_spawn()` in scripts.
+- The kernel does a program's system calls itself: this is unkernel's draft
+  "kwprog" (<https://github.com/pithings/unkernel/pull/470>, by Pooya Parsa),
+  extended to all of Linux's calls. It needs 2 CPUs or more. With one, or with
+  `?wasmcalls=0`, the arm64 helper `kwwasi` does them. aarch64 programs run
+  as before.
 
 Limits:
 
@@ -265,7 +267,9 @@ Limits:
   fails with `ENODEV`, and shared anonymous memory is not shared after a
   `fork()`. `long` has 32 bits, and ioctls whose structures hold pointers are
   not converted.
-- A signal handler runs at the end of a system call or in a `setjmp()`.
+- A signal handler runs at the end of a system call or in a `setjmp()`. It
+  cannot call `fork()` or `setjmp()`, nor can a callback of the C library's, as
+  `qsort()`'s.
 
 Speed, the same image with busybox for aarch64 (musl too) and for wasm
 (2026-12-28, Ryzen 9 9900X, Node.js 24, 2 CPUs, median of 3 runs):
@@ -290,8 +294,24 @@ Speed, the same image with busybox for aarch64 (musl too) and for wasm
 
 So computing is faster, and what makes many system calls or processes is
 slower: each system call is a round trip between the guest and the host.
-The table is from before system calls went through shared memory. With it, 64 MB
-into a pipe take a quarter of the time; the processes' times stay.
+The table is from before the changes above that made wasm faster. Now, against
+native x86-64 Linux on the same PC (2026-12-28, the same busybox version and
+static musl):
+
+| | native | wasm | wasm needs |
+|---|---|---|---|
+| `sed`, 400,000 lines | 0.19 s | 0.18 s | the same |
+| `sha256sum`, 57 MB | 0.14 s | 0.15 s | the same |
+| `gzip`, 19 MB | 0.22 s | 0.26 s | 1.2 times as long |
+| `grep`, 400,000 lines | 0.17 s | 0.21 s | 1.2 times as long |
+| `awk` loop, 3 M rounds | 0.70 s | 0.89 s | 1.3 times as long |
+| `sort`, 200,000 lines | 0.09 s | 0.19 s | 2.1 times as long |
+| shell loop, 200,000 rounds | 0.16 s | 0.51 s | 3.2 times as long |
+| command from a script | 0.15 ms | 0.45 ms | 3 times as long |
+| `echo` into `cat` | 0.15 ms | 1.30 ms | 9 times as long |
+| subshell (`fork`) | 0.05 ms | 0.55 ms | 11 times as long |
+
+A system call takes 0.3 µs, 4 kB through a pipe 0.8 µs.
 
 ### Doom
 
