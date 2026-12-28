@@ -1,0 +1,184 @@
+#!/bin/bash
+# clang for Linux programs in WebAssembly, under the name that recipes expect.
+# clang itself has no such target. This adds what differs from other
+# architectures: the C library's start, fork() and setjmp() for a program that
+# is linked (by Binaryen's Asyncify, only for the functions that need it), and
+# a static library where a shared one is asked for: there is no dynamic linker.
+# Arguments that only ELF has are left out.
+bin=$(dirname "$(readlink -f "$0")")
+native=$bin/..
+clang=clang
+cxx=
+[ "${0%++}" = "$0" ] || { clang=clang++; cxx=-fwasm-exceptions; }
+
+triple=${0##*/}
+triple=${triple%-clang*}
+symver='' info='' input=''
+mode=link gnu='-Dlinux -Dunix' out=a.out prev='' sysroot='' args=() objects=()
+for a; do
+	case $a in
+	-c | -S | -E | -M | -MM | -fsyntax-only) mode=compile ;;
+	-dumpmachine) echo "$triple"; exit ;;
+	--version | -v) info=$a ;;
+	-dump* | -print-* | -\#\#\#) [ $# -gt 3 ] || mode=compile ;;
+	-shared) mode=archive; continue ;;
+	-r) mode=relocatable ;;
+	# As gcc: no names there that a program may have.
+	-std=c[0-9]* | -std=iso* | -ansi) gnu= ;;
+	--sysroot=*) sysroot=${a#*=}; continue ;;
+	# clang has no such target with Linux; the one below is meant.
+	--target=*) continue ;;
+	# A return address is not in the memory here.
+	-fstack-protector* | -fcf-protection* | -mbranch-protection=* | -fstack-clash-protection) continue ;;
+	# All code is as position-independent as it needs to be.
+	-fPIC | -fpic | -fPIE | -fpie | -pie | -no-pie | -static | -static-pie) continue ;;
+	# The compiler has them built in.
+	-latomic) continue ;;
+	-pthread | -rdynamic | -Wl,-E | -Wl,--export-dynamic | -Wl,-z,* | -Wl,-O* | -Wl,-rpath* | -Wl,-soname* | -Wl,-h,* | \
+	-Wl,--as-needed | -Wl,--no-as-needed | -Wl,--hash-style* | -Wl,--build-id* | -Wl,--version-script* | -Wl,-Map* | \
+	-Wl,-B* | -Wl,--enable-new-dtags | -Wl,--no-undefined | -Wl,--no-copy-dt-needed-entries | -Wl,--start-group | \
+	-Wl,--end-group | -Wl,--dynamic-list* | -Wl,--undefined-version | -Wl,-dynamic-linker* | -fuse-ld=*) continue ;;
+	*.o | *.lo | *.a) [ "$prev" = -o ] || objects+=("$a") ;;
+	esac
+	case $a in -*) ;; *.[cSsoai] | *.cc | *.cpp | *.cxx | *.lo) input=1 ;; esac
+	# Versions of symbols are for the dynamic linker.
+	case $a in *.c | *.cc | *.cpp | *.cxx) ! grep -qs '\.symver' "$a" || symver="-include $bin/wasm-symver.h" ;; esac
+	[ "$prev" != -o ] || out=$a
+	prev=$a
+	args+=("$a")
+done
+if [ -n "$info" ] && [ -z "$input" ]; then
+	"$native/$clang" $info 2>&1 | sed "s/^Target: .*/Target: $triple/"
+	exit
+fi
+
+# __builtin_return_address(): nor can a program ask for it.
+[ -z "$cxx" ] || cxx="$cxx -stdlib++-isystem $sysroot/usr/include/c++/v1"
+# -Wno-error=: size_t is an unsigned long here, not an unsigned int as on other architectures of 32 bits.
+cmd=("$native/$clang" --target=wasm32-unknown-unknown --sysroot="$sysroot" -mbulk-memory -Qunused-arguments
+	-Wno-error=incompatible-pointer-types
+	-D__linux__ -D__unix__ -D__linux -D__unix -D__gnu_linux__ -D__builtin_return_address\(n\)=\(\(void*\)0\) $gnu $cxx $symver
+	-idirafter "$sysroot/usr/include")
+
+case $mode in
+compile) exec "${cmd[@]}" "${args[@]}" ;;
+relocatable) exec "${cmd[@]}" "${args[@]}" -nostdlib --ld-path="$native/wasm-ld" ;;
+archive)
+	# Sources among the arguments are rare here: a library is linked from objects.
+	rm -f "$out"
+	t=$(mktemp -d) || exit 1
+	trap 'rm -rf "$t"' EXIT
+	# What ELF has as DT_NEEDED: the libraries that a program with this one needs too. See add().
+	needed=
+	for a in "${args[@]}"; do
+		case $a in
+		-lc | -lm | -ldl | -lrt | -lpthread) ;;
+		-l*) needed="$needed $a" ;;
+		*/lib*.so | */lib*.so.* | lib*.so | lib*.so.*) [ "$a" = "$out" ] || { a=${a##*/lib}; a=${a#lib}; needed="$needed -l${a%%.so*}"; } ;;
+		esac
+	done
+	if [ -n "$needed" ]; then
+		printf '.section .custom_section.needed,"",@\n.ascii "WASM-NEEDED:%s;"\n' "$needed" > "$t/needed.s"
+		"$native/clang" --target=wasm32-unknown-unknown -c "$t/needed.s" -o "$t/needed.o" || exit 1
+		objects+=("$t/needed.o")
+	fi
+	# One without anything.
+	[ ${#objects[@]} -gt 0 ] || { "$native/llvm-ar" rc "$out"; exit; }
+	{ echo "CREATE $out"
+	for o in "${objects[@]}"; do case $o in *.a) echo "ADDLIB $o" ;; *) echo "ADDMOD $o" ;; esac; done
+	echo SAVE; echo END; } | "$native/llvm-ar" -M
+	exit ;;
+esac
+
+lib=$sysroot/usr/lib
+
+# A libNAME.so can be a script for the linker, "INPUT(libNAME.so.5 AS_NEEDED(-ltinfo))",
+# which wasm-ld does not read. Puts what it names into the arguments, and what a
+# library needs itself.
+dirs=()
+for a in "${args[@]}"; do case $a in -L?*) dirs+=("${a#-L}") ;; */*.so | */*.so.*) dirs+=("${a%/*}") ;; esac; done
+dirs+=("$lib" "$sysroot/lib")
+seen=' '
+add() {
+	local d f="" n
+	case $1 in
+	-l*) for d in "${dirs[@]}"; do
+			[ ! -e "$d/lib${1#-l}.so" ] || { f=$d/lib${1#-l}.so; break; }
+			[ ! -e "$d/lib${1#-l}.a" ] || break
+		done ;;
+	*.so | *.so.*) f=$1 ;;
+	esac
+	if [ -n "$f" ] && [ "$(head -c 4 "$f" 2>/dev/null | tr -d '\0')" != '!<ar' ] && grep -qs '^INPUT' "$f"; then
+		for d in $(sed -n 's/AS_NEEDED//g; s/^INPUT//p' "$f" | tr '(),' '   '); do
+			case $d in
+			-l*) add "$d" ;;
+			*) for f in "${dirs[@]}"; do [ ! -e "$f/$d" ] || { add "$f/$d"; break; }; done ;;
+			esac
+		done
+	else
+		expanded+=("$1")
+		[ -n "$f" ] || return 0
+		for n in $(grep -aso 'WASM-NEEDED:[^;]*;' "$f" | sed 's/^WASM-NEEDED://; s/;$//'); do
+			case $seen in *" $n "*) continue ;; esac
+			seen="$seen$n "
+			for d in "${dirs[@]}"; do
+				[ ! -e "$d/lib${n#-l}.so" ] || { add "$d/lib${n#-l}.so"; break; }
+				[ ! -e "$d/lib${n#-l}.a" ] || { add "$d/lib${n#-l}.a"; break; }
+			done
+		done
+	fi
+}
+expanded=()
+prev=
+for a in "${args[@]}"; do
+	if [ "$prev" = -o ]; then expanded+=("$a"); else add "$a"; fi
+	prev=$a
+done
+args=("${expanded[@]}")
+
+builtins=$(ls "$lib"/clang/*/lib/*/libclang_rt.builtins-wasm32.a 2>/dev/null | head -n 1)
+cxxlibs=
+[ -z "$cxx" ] || [ ! -e "$lib/libc++abi.a" ] || cxxlibs="-lc++ -lc++abi -lunwind"
+# -Bdynamic: finds libNAME.so, which is a static library here.
+# --allow-multiple-definition: a program may define what a shared library has too, and wins.
+# --table-base: the address of a function must not be 1 or 2, which are SIG_IGN and SIG_HOLD.
+link() {
+	"${cmd[@]}" -Wl,-Bdynamic "$@" "${args[@]}" -g -nostdlib --no-wasm-opt --ld-path="$native/wasm-ld" \
+		-L"$lib" $cxxlibs -lc $builtins -Wl,--entry,_start -Wl,-z,stack-size=1048576,--table-base=16,--allow-multiple-definition
+}
+t=$(mktemp -d) || exit 1
+trap 'rm -rf "$t"' EXIT
+# musl's start calls __main_argc_argv(), clang's name for a main() with arguments. For a main(void)
+# libc has one, which must come before that of a program's own library with examples or tests.
+first=()
+o=()
+for a in "${objects[@]}"; do case $a in *.o) o+=("$a") ;; esac; done
+if [ ${#o[@]} -gt 0 ]; then
+	case " $("$native/llvm-nm" --defined-only --just-symbol-name "${o[@]}" 2>/dev/null | tr '\n' ' ')" in
+	*" __main_argc_argv "*) ;;
+	*" main "*) "$native/llvm-ar" p "$lib/libc.a" __main_argc_argv.o > "$t/main.o" && first=("$t/main.o") ;;
+	esac
+fi
+link "${first[@]}" 2> "$t/err"; r=$?
+# A main() with an envp.
+if grep -q 'function signature mismatch: main$' "$t/err"; then
+	link "$lib/main3.o" 2> "$t/err"; r=$?
+fi
+cat "$t/err" >&2
+[ $r = 0 ] || exit $r
+case ${out##*/} in conftest* | a.out | cmTC_* | sanitycheck*) exit 0 ;; esac
+[ "$(head -c 4 "$out" 2>/dev/null | od -An -tx1 | tr -d ' ')" = 0061736d ] || exit 0
+
+features="--enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int
+	--enable-multivalue --enable-reference-types --enable-exception-handling"
+set -e
+"$native/wasm-opt" -q "$out" $features --strip-dwarf -g -o "$t/in"
+"$native/wasm-opt" -q "$t/in" $features -S -o "$t/wat"
+python3 "$bin/wasm-asyncify-list.py" < "$t/wat" > "$t/list"
+# Without one of them it needs no pass, and an empty list would mean all functions.
+# One that has fork() linked in, but never calls it, still has to lose Asyncify's imports.
+[ -s "$t/list" ] || ! grep -q '(import "asyncify"' "$t/wat" || echo none > "$t/list"
+asyncify=
+[ ! -s "$t/list" ] || asyncify="--asyncify --pass-arg=asyncify-onlylist@@$t/list"
+"$native/wasm-opt" -q "$t/in" $features $asyncify -O2 --strip-debug -o "$out"
+chmod +x "$out"

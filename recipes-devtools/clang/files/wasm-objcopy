@@ -1,0 +1,7 @@
+#!/bin/sh
+# llvm-objcopy, for recipes that ask an empty program for the name of the
+# dynamic linker (--dump-section .interp=FILE): there is none, so no name.
+for a; do
+	case $a in *.interp=*) : > "${a#*.interp=}"; exit ;; esac
+done
+exec "$(dirname "$(readlink -f "$0")")/../llvm-objcopy" "$@"

@@ -1,12 +1,9 @@
-SUMMARY = "Tests for musl-wasm in an unkernel guest"
-DESCRIPTION = "musl-wasm is for the build only and has no package. This is the \
-ptest for the parts of it that its users' own tests do not reach: mmap(), \
+SUMMARY = "Tests for musl on wasm32 in an unkernel guest"
+DESCRIPTION = "The parts of musl's wasm32 port that its users' own tests do not reach: mmap(), \
 the memory of a fork(), and signals around system calls."
 HOMEPAGE = "https://unkernel.dev"
 LICENSE = "MIT"
 LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda2f7b4f302"
-
-DEPENDS = "${WASM_DEPENDS}"
 
 SRC_URI = "file://call-test.c \
            file://fork-test.c \
@@ -15,17 +12,14 @@ SRC_URI = "file://call-test.c \
            "
 S = "${UNPACKDIR}"
 
-inherit allarch ptest wasm-linux
-
-export ZIG_GLOBAL_CACHE_DIR = "${WORKDIR}/zig-cache"
-export ZIG_LOCAL_CACHE_DIR = "${WORKDIR}/zig-cache"
+inherit ptest
 
 do_configure[noexec] = True
+COMPATIBLE_HOST = "wasm32.*-linux"
 
 do_compile() {
     for t in call-test fork-test mmap-test; do
-        ${WASM_CC} ${WASM_CFLAGS} -O2 -Wall ${S}/$t.c ${WASM_LDFLAGS} -o ${B}/$t
-        wasm_finish ${B}/$t
+        ${CC} ${CFLAGS} -Wall ${S}/$t.c ${LDFLAGS} -o ${B}/$t
     done
 }
 

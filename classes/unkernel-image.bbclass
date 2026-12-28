@@ -5,6 +5,8 @@
 # passwordless sudo (kw-distro installs the sudoers drop-in), in the groups
 # unkernel's kw layer gives the display, input and sound devices to.
 inherit extrausers
+# extrausers does not ask for useradd itself, and not every image has a package that does.
+do_rootfs[depends] += "shadow-native:do_populate_sysroot"
 EXTRA_USERS_PARAMS:append = " useradd -m -U -s /bin/sh -G video,input,audio user; usermod -p '' user;"
 
 # /usr/lib/kw-image: an id that changes with every image, so unkernel knows

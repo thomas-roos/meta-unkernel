@@ -5,6 +5,7 @@
 #include <poll.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -224,12 +225,26 @@ static void processes(void)
 	/* What kwwasi has open stays, and the program goes on. */
 	check("close_range()", !syscall(SYS_close_range, fd, ~0U, 0) && fcntl(fd, F_GETFD) == -1 &&
 	      errno == EBADF && fcntl(1, F_GETFD) == 0);
+	/* The same one by one, as Python's subprocess does before it starts a command. */
+	pid = fork();
+	if (!pid) {
+		for (fd = 3; fd < 1024; fd++) close(fd);
+		execl("/bin/sh", "sh", "-c", "exit 6", (char *)0);
+		_exit(1);
+	}
+	check("a command after close() of everything", WEXITSTATUS(end_of(pid)) == 6);
+	fd = fcntl(1, F_DUPFD, 600);
+	check("close() of an own high descriptor", fd >= 600 && !close(fd) && fcntl(fd, F_GETFD) == -1);
 }
 
 int main(void)
 {
+	void (*volatile first)(int) = handler;
 	pid_t pid;
 	int n;
+
+	/* The linker counts functions from 1 by itself. */
+	check("a handler is not SIG_IGN or SIG_HOLD", (uintptr_t)first > 2);
 
 	waiting();
 	between();

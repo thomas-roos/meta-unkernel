@@ -1,0 +1,11 @@
+#!/bin/sh
+# wasm-ld with the answers that libtool asks a linker for before it builds shared
+# libraries, as ld.lld gives them. They are static ones here, see wasm-clang.
+ld=$(dirname "$(readlink -f "$0")")/../wasm-ld
+for a; do
+	case $a in
+	-v | -V | --version) echo "$("$ld" --version) (compatible with GNU linkers)"; exit ;;
+	--help) "$ld" --help; echo "wasm-ld: supported targets: elf"; exit ;;
+	esac
+done
+exec "$ld" "$@"
