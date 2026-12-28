@@ -44,7 +44,7 @@ UNKERNEL_WASM_OPT ?= "-g -O2"
 # alone, for images that are an initramfs themselves.
 UNKERNEL_BASE ?= "1"
 
-DEPENDS += "unkernel-llvm-native zig-bin-native nodejs-bin-native binaryen-bin-native \
+DEPENDS += "unkernel-llvm-native zig-bin-native nodejs-bin-native binaryen-native \
            bc-native bison-native flex-native openssl-native elfutils-native zlib-native \
            e2fsprogs-native"
 # nooelint: oelint.vars.valuequoted - bitbake master reads it as a boolean

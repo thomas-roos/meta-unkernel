@@ -2,7 +2,7 @@
 # clang and musl-wasm. For a recipe or bbappend: put WASM_CC, WASM_CFLAGS and
 # WASM_LDFLAGS where the build wants them, then run wasm_finish on the program.
 
-WASM_DEPENDS = "zig-bin-native binaryen-bin-native musl-wasm"
+WASM_DEPENDS = "zig-bin-native binaryen-native musl-wasm"
 WASM_SYSROOT = "${STAGING_LIBDIR}/musl-wasm"
 
 WASM_CC = "zig cc -target wasm32-freestanding -nostdinc -isystem ${WASM_SYSROOT}/include"
@@ -10,6 +10,7 @@ WASM_CC = "zig cc -target wasm32-freestanding -nostdinc -isystem ${WASM_SYSROOT}
 WASM_CFLAGS = "-mbulk-memory -D__linux__ -D__unix__ -Dlinux \
                -Werror=implicit-function-declaration"
 # -g: wasm_finish needs the names of the functions, and strips them.
+# shortcut: a handler that is the first function of a program has address 1, SIG_IGN, and never runs. zig has no --table-base; machine unkernel-wasm32 (clang) has it.
 WASM_LDFLAGS = "-g ${WASM_SYSROOT}/lib/libc.a -Wl,--entry,_start -Wl,-z,stack-size=1048576"
 
 # C++, with libcxx-wasm: exceptions, but no threads. Such a program has no fork(),
