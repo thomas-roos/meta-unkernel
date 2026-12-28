@@ -1,0 +1,84 @@
+From: Thomas Roos <thomas@roosesweb.de>
+Date: Mon, 28 Dec 2026 17:00:00 +0100
+Subject: [PATCH] ash: start programs with posix_spawn() where that is enough
+
+vfork() is a fork() in a WebAssembly guest of unkernel, and copies the
+shell, only for the copy to be replaced by execve(). A shell without job
+control has nothing else to do in the child but SIGQUIT's default action,
+which posix_spawn() can do. If it fails, vfork() goes on as before, and
+its child reports what is wrong.
+
+`true` in a loop takes 0.50 ms instead of 1.1 there.
+
+Upstream-Status: Pending
+---
+--- a/shell/ash.c
++++ b/shell/ash.c
+@@ -204,6 +204,7 @@
+ #define JOBS ENABLE_ASH_JOB_CONTROL
+ 
+ #include <fnmatch.h>
++#include <spawn.h>
+ #include <sys/times.h>
+ #include <sys/utsname.h> /* for setting $HOSTNAME */
+ #include "busybox.h" /* for applet_names */
+@@ -6274,6 +6275,46 @@
+ 	/* NOTREACHED */
+ }
+ 
++/* Start a program without a copy of the shell, which is expensive where
++ * vfork() is a fork(). Only where the child has nothing to do but execve().
++ * Return -1 if that is not so, or if it fails: then the child of a vfork()
++ * tries again, and says what is wrong. */
++static int
++spawnexec(struct job *jp, char **argv, const char *path, int idx)
++{
++	char **envp;
++	posix_spawnattr_t attr;
++	sigset_t dfl;
++	pid_t pid = -1;
++
++	if (ENABLE_FEATURE_SH_STANDALONE || iflag IF_ASH_JOB_CONTROL(|| jp->jobctl))
++		return -1;
++
++	posix_spawnattr_init(&attr);
++	/* As in forkchild() */
++	if (shlvl == 0 && !trap[SIGQUIT] && sigmode[SIGQUIT - 1] != S_HARD_IGN) {
++		sigemptyset(&dfl);
++		sigaddset(&dfl, SIGQUIT);
++		posix_spawnattr_setsigdefault(&attr, &dfl);
++		posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
++	}
++	envp = listvars(VEXPORT, VUNSET, /*strlist:*/ NULL, /*end:*/ NULL);
++	if (strchr(argv[0], '/') != NULL) {
++		if (posix_spawn(&pid, argv[0], NULL, &attr, argv, envp) != 0)
++			pid = -1;
++	} else {
++		while (padvance(&path, argv[0]) >= 0) {
++			if (--idx < 0 && pathopt == NULL) {
++				if (posix_spawn(&pid, stackblock(), NULL, &attr, argv, envp) != 0)
++					pid = -1;
++				break;
++			}
++		}
++	}
++	posix_spawnattr_destroy(&attr);
++	return pid;
++}
++
+ static struct job*
+ vforkexec(union node *n, char **argv, const char *path, int idx)
+ {
+@@ -6282,6 +6323,12 @@
+ 
+ 	jp = makejob(1);
+ 
++	pid = spawnexec(jp, argv, path, idx);
++	if (pid > 0) {
++		forkparent(jp, n, FORK_FG, pid);
++		return jp;
++	}
++
+ 	sigblockall(NULL);
+ 	vforked = 1;
+ 
