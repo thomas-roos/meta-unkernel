@@ -10,7 +10,7 @@
                     }
                 },
                 "branch": "master",
-                "rev": "0dd44b5d62e9a820eb0a672c85a65777b5dcca28"
+                "rev": "ef4632f054810f1f1e33333da5de621dff2ac849"
             }
         },
         "openembedded-core": {
@@ -21,7 +21,7 @@
                     }
                 },
                 "branch": "master",
-                "rev": "def7a72e6c33688619f567049194f6808b5849c8"
+                "rev": "d84f700f340b10da635f06bc29265bccdbb0dec0"
             },
             "path": "openembedded-core"
         },
@@ -45,7 +45,7 @@
                     }
                 },
                 "branch": "master",
-                "rev": "27c62307166e9d74a45f23c1191cc5757fccee18"
+                "rev": "c8b2b4cce8cf9fc932959b7f58ef89cdc4b74c77"
             },
             "path": "meta-openembedded"
         },
