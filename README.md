@@ -47,6 +47,9 @@ KMS, with a patch that makes SDL scan out in a format the display plane
 takes). Boot with the page's GL option and run `gzdoom`. The GitHub Pages
 image is `unkernel-image-demo` from this configuration (65 MB).
 
+The configuration `wasm` builds `core-image-minimal` with its whole user space
+in WebAssembly. See [User space in WebAssembly](#user-space-in-webassembly).
+
 The configuration `tiny` (`... bitbake-setup.conf.json tiny machine/unkernel`)
 is the other end: `bitbake unkernel-image-tiny` with `DISTRO =
 "unkernel-tiny"`. See [Tiny](#tiny).
@@ -211,19 +214,76 @@ ETags a second apart, unkernel#239).
 ## User space in WebAssembly
 
 User space is aarch64 code on unkernel's JIT, but the guest also runs
-`wasm32-wasi` programs, directly on the engine of the browser or Node.js. To
-the guest they are ordinary processes. `wasi-hello` (in `unkernel-image-demo`)
-is the first one built here, with Zig's clang and wasi-libc:
+WebAssembly programs, directly on the engine of the browser or Node.js. To the
+guest they are ordinary processes. The smallest one is `wasi-hello` (in
+`unkernel-image-demo`), built with Zig's clang and wasi-libc:
 
 ```sh
 wasi-hello        # Hello from WebAssembly, on ID=...
 ```
 
 The web page serves these programs; the CLI needs `--wasi`, without which they
-exit with 126. WASI has no `fork()`, `exec()`, file `mmap()` or signal
-handlers, and each file call is a round trip to the host. So it suits programs
-that compute; init, shells and daemons stay aarch64. See
-[unkernel's docs](https://unkernel.dev/sdk/wasi).
+exit with 126. See [unkernel's docs](https://unkernel.dev/sdk/wasi).
+
+With `DISTRO = "unkernel-wasm"` (configuration `wasm`: `...
+bitbake-setup.conf.json wasm machine/unkernel`) `core-image-minimal` has no
+aarch64 program at all: init, mdev, the shell and all commands are busybox as
+WebAssembly. Only unkernel's own base (kwbox, its initramfs) stays aarch64.
+
+```sh
+bitbake core-image-minimal
+cd tmp/deploy/images/unkernel
+node unkernel-web/unkernel/cli.mjs unkernel-kernel/unkernel.wasm --wasi --cpus 2 \
+  --distro core-image-minimal-unkernel.rootfs.erofs
+```
+
+The CLI is the one built here: that of the 0.3.0 release is too old for it.
+Root is `su` (empty password), as there is no sudo.
+
+How it works:
+
+- busybox is oe-core's, source and configuration unchanged, compiled against
+  `musl-wasm`: oe-core's musl with a wasm32 port, whose system calls go to the
+  guest's kernel through unkernel's import modules. `wasm-linux.bbclass` has
+  the compiler settings, for other programs.
+- `fork()` and `setjmp()`: Binaryen's Asyncify unwinds the stack into memory;
+  the child is a new instance of the program that gets the parent's memory
+  through a pipe.
+- Two patches for unkernel (`recipes-kernel/linux-unkernel/files`): more
+  allowed system calls for kwwasi, `execve()` among them, and the host keeps a
+  program's worker after an `execve()`.
+
+Limits:
+
+- `fork()` loads the program's file again. Replace busybox while it runs, and
+  the shells and the init that are running can start nothing any more: reboot.
+- No threads, no shared `mmap()`, `long` has 32 bits, and ioctls whose
+  structures hold pointers are not converted.
+- A signal handler runs at the end of a system call or in a `setjmp()`.
+
+Speed, the same image with busybox for aarch64 (musl too) and for wasm
+(2026-12-28, Ryzen 9 9900X, Node.js 24, 2 CPUs, median of 3 runs):
+
+| | aarch64 (JIT) | wasm | wasm is |
+|---|---|---|---|
+| `awk` loop, 5 M rounds | 24.99 s | 3.19 s | 7.8 times as fast |
+| `sort -n`, 200,000 lines | 9.01 s | 1.32 s | 6.8 times as fast |
+| `grep`, 800,000 lines | 3.11 s | 0.62 s | 5.0 times as fast |
+| `sed`, 800,000 lines | 7.66 s | 1.65 s | 4.6 times as fast |
+| shell loop, 200,000 rounds | 2.76 s | 0.93 s | 3.0 times as fast |
+| `gzip`, 800,000 lines | 2.33 s | 0.79 s | 2.9 times as fast |
+| `sha256sum`, 64 MB | 0.71 s | 0.54 s | 1.3 times as fast |
+| `md5sum`, 64 MB | 0.21 s | 0.40 s | 1.9 times as slow |
+| `wc`, 800,000 lines | 0.21 s | 0.40 s | 1.9 times as slow |
+| `cat` into a pipe, 64 MB | 0.03 s | 0.97 s | about 30 times as slow |
+| subshell (`fork`) | 0.15 ms | 1.6 ms | 11 times as slow |
+| command (`fork` and `exec`) | 0.35 ms | 1.9 ms | 5 times as slow |
+| `echo` into `cat` | 0.5 ms | 3.5 ms | 7 times as slow |
+| boot to the login (median of 5) | 0.31 s | 0.51 s | 1.6 times as slow |
+| root disk (erofs) | 877 kB | 709 kB | 19 % smaller |
+
+So computing is faster, and what makes many system calls or processes is
+slower: each system call is a round trip between the guest and the host.
 
 ## Tiny
 

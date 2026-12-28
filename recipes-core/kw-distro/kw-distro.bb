@@ -6,16 +6,19 @@ kwbox and /usr/lib/kw come from unkernel's base layer at boot and must not be in
 LICENSE = "MIT"
 LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda2f7b4f302"
 
-SRC_URI = "file://inittab-kw file://kw-sudoers \
+SRC_URI = "file://inittab-kw file://inittab-kw-busybox file://kw-sudoers \
            file://kw-boot.service file://kw-console.service file://kw-serve.service"
 S = "${UNPACKDIR}"
+
+# busybox init's inittab names a terminal where sysvinit's has an id.
+KW_INITTAB = "${@'inittab-kw-busybox' if d.getVar('VIRTUAL-RUNTIME_init_manager') == 'busybox' else 'inittab-kw'}"
 
 inherit allarch systemd
 
 SYSTEMD_SERVICE:${PN} = "kw-boot.service kw-console.service kw-serve.service"
 
 do_install() {
-	install -Dm0644 ${S}/inittab-kw ${D}${datadir}/kw-distro/inittab-kw
+	install -Dm0644 ${S}/${KW_INITTAB} ${D}${datadir}/kw-distro/inittab-kw
 	# 0750, as sudo-lib has it: rpm refuses a directory two packages own with different modes.
 	install -d -m 0750 ${D}${sysconfdir}/sudoers.d
 	install -m 0440 ${S}/kw-sudoers ${D}${sysconfdir}/sudoers.d/kw-user
@@ -35,8 +38,8 @@ do_install() {
 	fi
 }
 
-# Append the kw entries to sysvinit's inittab in the image (the file belongs to
-# sysvinit-inittab, so do it at rootfs time rather than in a second package).
+# Append the kw entries to init's inittab in the image (the file belongs to
+# sysvinit-inittab or busybox-inittab, so do it at rootfs time rather than in a second package).
 pkg_postinst:${PN}() {
 	if [ -e $D${sysconfdir}/inittab ]; then
 		grep -q kwbox $D${sysconfdir}/inittab || cat $D${datadir}/kw-distro/inittab-kw >> $D${sysconfdir}/inittab
@@ -46,4 +49,4 @@ pkg_postinst:${PN}() {
 FILES:${PN} = "${datadir}/kw-distro ${sysconfdir}/sudoers.d/kw-user ${libdir}/kw-distro ${systemd_unitdir}/system \
                ${sysconfdir}/systemd/system"
 RDEPENDS:${PN} = "os-release sudo"
-RDEPENDS:${PN} += "${@bb.utils.contains('DISTRO_FEATURES', 'systemd', '', 'sysvinit-inittab', d)}"
+RDEPENDS:${PN} += "${@{'systemd': '', 'busybox': 'busybox-inittab'}.get(d.getVar('VIRTUAL-RUNTIME_init_manager'), 'sysvinit-inittab')}"

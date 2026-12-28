@@ -5,7 +5,7 @@
 # passwordless sudo (kw-distro installs the sudoers drop-in), in the groups
 # unkernel's kw layer gives the display, input and sound devices to.
 inherit extrausers
-EXTRA_USERS_PARAMS:append = " useradd -m -s /bin/sh -G video,input,audio user; usermod -p '' user;"
+EXTRA_USERS_PARAMS:append = " useradd -m -U -s /bin/sh -G video,input,audio user; usermod -p '' user;"
 
 # /usr/lib/kw-image: an id that changes with every image, so unkernel knows
 # when to reset a saved overlay.
