@@ -1529,7 +1529,7 @@ index eef889f..ed30f02 100644
  }
  
 diff --git a/js/core/wasi-program.ts b/js/core/wasi-program.ts
-index d46c034..12db868 100644
+index d46c034..11b9e7c 100644
 --- a/js/core/wasi-program.ts
 +++ b/js/core/wasi-program.ts
 @@ -73,8 +73,10 @@ import { endedBy, threadCpuUs, WASI_MEMORY, WASI_MODULES, wasiErrno } from "./wa
@@ -1667,7 +1667,26 @@ index d46c034..12db868 100644
  	/** The channel's control words as BigInt64 (CH_WAITED, CH_WAITING), or undefined without a channel. */
  	#wait: BigInt64Array | undefined;
  	/** This thread begins to wait (CH_WAITING). */
-@@ -685,6 +736,7 @@ class Program {
+@@ -666,11 +717,16 @@ class Program {
+ 		p?.(body);
+ 	}
+ 
++	// Kept until the memory grows and has another buffer: a shell asks for signals before each command.
++	#seenBytes: Uint8Array<ArrayBuffer> | undefined;
++	#seenView: DataView | undefined;
+ 	get #u8(): Uint8Array<ArrayBuffer> {
+-		return new Uint8Array(this.memory!.buffer as ArrayBuffer);
++		const buffer = this.memory!.buffer as ArrayBuffer;
++		return this.#seenBytes?.buffer === buffer ? this.#seenBytes : (this.#seenBytes = new Uint8Array(buffer));
+ 	}
+ 	get #dv(): DataView {
+-		return new DataView(this.memory!.buffer);
++		const buffer = this.memory!.buffer;
++		return this.#seenView?.buffer === buffer ? this.#seenView : (this.#seenView = new DataView(buffer));
+ 	}
+ 
+ 	/**
+@@ -685,6 +741,7 @@ class Program {
  			const err = new DataView(body.buffer, body.byteOffset, body.byteLength).getInt32(0, true);
  			return { err: err ? wasiErrno(err) : 0, linux: err, data: body.subarray(4) };
  		};
@@ -1675,7 +1694,7 @@ index d46c034..12db868 100644
  		const ch = this.#ch, ctl = this.#ctl;
  		if (!ch || !ctl) {
  			if (tail) for (const t of tail) req.bytes(t);
-@@ -698,7 +750,7 @@ class Program {
+@@ -698,7 +755,7 @@ class Program {
  		const more = tail ? tail.reduce((n, t) => n + t.length, 0) : 0;
  		const head = req.frame(op, more);
  		if (!channelRoom(ch, head.length + more)) return { err: E.NAMETOOLONG, linux: EBIG, data: new Uint8Array() };
@@ -1684,7 +1703,7 @@ index d46c034..12db868 100644
  		area.set(head);
  		if (tail) {
  			let at = head.length;
-@@ -707,6 +759,15 @@ class Program {
+@@ -707,6 +764,15 @@ class Program {
  				at += t.length;
  			}
  		}
@@ -1700,7 +1719,7 @@ index d46c034..12db868 100644
  		Atomics.store(ctl, CH_LEN, area.length);
  		const seq = ++this.#seq | 0;
  		Atomics.store(ctl, CH_REQ, seq);
-@@ -720,7 +781,50 @@ class Program {
+@@ -720,7 +786,50 @@ class Program {
  			for (let rep; (rep = Atomics.load(ctl, CH_REP)) !== seq;) Atomics.wait(ctl, CH_REP, rep);
  			this.#waitEnd();
  		}
@@ -1752,7 +1771,7 @@ index d46c034..12db868 100644
  	}
  	/** Sleep `ms` (poll_oneoff with only clocks). */
  	#sleep(ms: number): Maybe<void> {
-@@ -1070,7 +1174,7 @@ class Program {
+@@ -1070,7 +1179,7 @@ class Program {
  			// (buf, len, u32 *size): the cwd and its NUL, or RANGE and the size it needs
  			start_cwd: (buf: number, len: number, size: number) => {
  				buf >>>= 0, len >>>= 0, size >>>= 0;
@@ -1761,7 +1780,7 @@ index d46c034..12db868 100644
  				if (!this.#inside(size, 4) || (fits && !this.#inside(buf, need))) return E.FAULT;
  				u32(size, need);
  				if (!fits) return E.RANGE;
-@@ -1134,11 +1238,19 @@ class Program {
+@@ -1134,11 +1243,19 @@ class Program {
  		};
  	}
  
@@ -1781,7 +1800,7 @@ index d46c034..12db868 100644
  		const u8 = this.#u8, dv = this.#dv;
  		const req = new Enc(8 + n * 16).u32(nr).u32(n), data: Uint8Array[] = [], outs: Array<[number, number]> = [], imm: number[] = [];
  		let total = 0;
-@@ -1320,6 +1432,10 @@ class Program {
+@@ -1320,6 +1437,10 @@ class Program {
  	 */
  	#sigtake(mask: bigint, out: number): Maybe<number> {
  		if (!this.#inside(out, 8)) return E.FAULT;
@@ -1792,7 +1811,7 @@ index d46c034..12db868 100644
  		if (this.#sigHint && !Atomics.exchange(this.#ctl!, CH_SIGNAL, 0)) {
  			this.#dv.setBigUint64(out, 0n, true);
  			return E.SUCCESS;
-@@ -1538,7 +1654,7 @@ class Program {
+@@ -1538,7 +1659,7 @@ class Program {
  			if (ours) {
  				const f = own(host[imp.module]!, imp.name);
  				if (imp.name === "sigfd") this.#sigHint = false;
