@@ -46,6 +46,24 @@ static int memory(size_t pages, size_t step)
 	return ok;
 }
 
+// A child that forks again must keep its locals, those from before its fork() too.
+static __attribute__((noinline)) int nested(int level)
+{
+	volatile int before[600], after[600];
+	int status, lost = 0;
+	pid_t pid;
+
+	for (int i = 0; i < 600; i++) before[i] = ~i;
+	pid = fork();
+	if (!pid) {
+		for (int i = 0; i < 600; i++) after[i] = i + level;
+		if (level) lost = !nested(level - 1);
+		for (int i = 0; i < 600; i++) lost |= before[i] != ~i || after[i] != i + level;
+		_exit(lost);
+	}
+	return pid > 0 && waitpid(pid, &status, 0) == pid && !status;
+}
+
 // The locals of every level have to be there when the child returns through them.
 static __attribute__((noinline)) int deep(int level)
 {
@@ -95,6 +113,7 @@ int main(int argc, char **argv)
 
 	if (argc == 2) return strcmp(argv[0], "-name") ? 1 : 42;
 
+	check("a child of a child keeps its locals", nested(3));
 	check("a few pages", memory(4, 1));
 	check("300 separate pages", memory(600, 2 * PAGE / 4));
 	check("5 MB, more than a pipe holds", memory(1280, 1));

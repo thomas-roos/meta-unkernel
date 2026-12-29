@@ -19,6 +19,8 @@
 #include <sys/personality.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/sendfile.h>
+#include <sys/stat.h>
 #include <sys/prctl.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -440,6 +442,27 @@ static void more_calls(void)
 	close(b);
 }
 
+static void sizes(void)
+{
+	const off_t large[] = { 1ll << 31, (1ll << 32) + (1ll << 31) + 7 };
+	int fd = open("/tmp/call-test.large", O_RDWR | O_CREAT | O_TRUNC, 0600), pair[2], ok = 1;
+	struct stat st;
+	char buf[20];
+	off_t from = 3;
+
+	unlink("/tmp/call-test.large");
+	for (int i = 0; i < 2; i++) ok &= !ftruncate(fd, large[i]) && !fstat(fd, &st) && st.st_size == large[i];
+	check("ftruncate() to more than 2 GB", ok);
+	ftruncate(fd, 0);
+	pwrite(fd, "0123456789", 10, 0);
+	socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
+	check("sendfile() to a socket", sendfile(pair[0], fd, &from, 100) == 7 && from == 10 &&
+	      read(pair[1], buf, sizeof(buf)) == 7 && !memcmp(buf, "3456789", 7));
+	close(pair[0]);
+	close(pair[1]);
+	close(fd);
+}
+
 int main(void)
 {
 	void (*volatile first)(int) = handler;
@@ -456,6 +479,7 @@ int main(void)
 	handlers();
 	processes();
 	more_calls();
+	sizes();
 	check("system()", WEXITSTATUS(system("exit 5")) == 5);
 	pid = fork();
 	if (!pid)

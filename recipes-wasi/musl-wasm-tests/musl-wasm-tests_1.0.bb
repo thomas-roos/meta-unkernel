@@ -9,6 +9,7 @@ SRC_URI = "file://call-test.c \
            file://fork-test.c \
            file://mmap-test.c \
            file://run-ptest \
+           file://thread-test.c \
            "
 S = "${UNPACKDIR}"
 
@@ -18,13 +19,13 @@ do_configure[noexec] = True
 COMPATIBLE_HOST = "wasm32.*-linux"
 
 do_compile() {
-    for t in call-test fork-test mmap-test; do
+    for t in call-test fork-test mmap-test thread-test; do
         ${CC} ${CFLAGS} -Wall ${S}/$t.c ${LDFLAGS} -o ${B}/$t
     done
 }
 
 do_install_ptest() {
-    install -m 0755 ${B}/call-test ${B}/fork-test ${B}/mmap-test ${D}${PTEST_PATH}/
+    install -m 0755 ${B}/call-test ${B}/fork-test ${B}/mmap-test ${B}/thread-test ${D}${PTEST_PATH}/
 }
 
 # Only the tests.
