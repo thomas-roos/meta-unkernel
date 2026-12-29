@@ -83,7 +83,7 @@ do_deploy() {
 	install -m 0644 ${S}/xterm/package/lib/xterm.js ${S}/xterm/package/css/xterm.css \
 		${S}/xterm-fit/package/lib/addon-fit.js $d/xterm/
 	install -m 0644 ${S}/coi/package/coi-serviceworker.min.js $d/
-	sed 's|@UNKERNEL_WEB_WISP@|${UNKERNEL_WEB_WISP}|' ${S}/index.html > $d/index.html
+	sed -e 's|@UNKERNEL_WEB_WISP@|${UNKERNEL_WEB_WISP}|' -e 's|@MACHINE@|${MACHINE}|' ${S}/index.html > $d/index.html
 	if [ -n "${UNKERNEL_WEB_KERNEL}" ]; then
 		install -m 0644 ${DEPLOY_DIR_IMAGE}/unkernel-kernel/unkernel.wasm $d/unkernel/unkernel.wasm
 	fi

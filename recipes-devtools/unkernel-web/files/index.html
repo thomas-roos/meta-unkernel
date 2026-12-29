@@ -28,7 +28,7 @@
 <body>
 <header>
   <b>core-image-minimal</b>, built by <a href="https://github.com/thomas-roos/meta-unkernel">meta-unkernel</a>
-  with <code>MACHINE = "unkernel"</code>, booting on <a href="https://unkernel.dev">unkernel</a>
+  with <code>MACHINE = "@MACHINE@"</code>, booting on <a href="https://unkernel.dev">unkernel</a>
   (Linux compiled to WebAssembly). Everything runs in this tab. <span id="status"></span> <span id="netStatus"></span>
 </header>
 <form id="opts">
@@ -62,10 +62,10 @@ const params = new URLSearchParams(location.search);
 // edge nodes disagreeing on ETags does not matter; else the deploy directory's link.
 const published = params.get("image") ? "" : await fetch("image.txt", { cache: "no-cache" })
   .then((r) => r.ok ? r.text() : "", () => "").then((t) => t.trim());
-const image = params.get("image") || published || "core-image-minimal-unkernel.rootfs.erofs";
+const image = params.get("image") || published || "core-image-minimal-@MACHINE@.rootfs.erofs";
 const status = document.getElementById("status"), form = document.getElementById("opts");
 // The header and title name the image (core-image-minimal, unkernel-image-demo, ...).
-document.querySelector("header b").textContent = image.split("/").pop().replace(/-unkernel\.rootfs.*$/, "");
+document.querySelector("header b").textContent = image.split("/").pop().replace(/-unkernel(-wasm32)?\.rootfs.*$/, "");
 document.title = `meta-unkernel: ${document.querySelector("header b").textContent} in your browser`;
 
 // Options, preset from the URL: ?cpus=N, ?persist=0, ?reset=1, ?display=WxH|window|0, ?gpu=0,
