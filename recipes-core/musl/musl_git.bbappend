@@ -1,5 +1,5 @@
-# The machines with tune-wasm32.inc: the port of musl-wasm, as the C library of the system.
-FILESEXTRAPATHS:prepend:wasm32 := "${THISDIR}/../../recipes-wasi/musl-wasm/files:"
+# The machines with tune-wasm32.inc: a port to WebAssembly, as the C library of the system.
+FILESEXTRAPATHS:prepend:wasm32 := "${THISDIR}/files:"
 SRC_URI:append:wasm32 = " file://0001-Add-a-wasm32-port-for-Linux-guests-of-unkernel.patch"
 DEPENDS:wasm32 = "virtual/cross-cc linux-libc-headers bsd-headers"
 

@@ -1,5 +1,5 @@
 # The machines with tune-wasm32.inc: clang by a script, see there. GNU's binutils have no WebAssembly.
-FILESEXTRAPATHS:prepend:wasm32 := "${THISDIR}/files:${THISDIR}/../../recipes-wasi/musl-wasm/files:"
+FILESEXTRAPATHS:prepend:wasm32 := "${THISDIR}/files:"
 SRC_URI:append:wasm32 = " file://wasm-clang file://wasm-asyncify-list.py \
     file://wasm-objcopy file://wasm-symver.h file://wasm-ld-gnu"
 S:wasm32 = "${UNPACKDIR}"

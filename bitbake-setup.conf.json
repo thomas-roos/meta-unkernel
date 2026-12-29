@@ -167,7 +167,7 @@
                     "oe-core/yocto/sstate-mirror-cdn",
                     "oe-core/yocto/root-login-with-empty-password",
                     "distro/unkernel-wasm",
-                    "machine/unkernel"
+                    "machine/unkernel-wasm32"
                 ]
             },
             {
@@ -185,7 +185,7 @@
                     "oe-core/yocto/sstate-mirror-cdn",
                     "oe-core/yocto/root-login-with-empty-password",
                     "distro/unkernel-wasm",
-                    "machine/unkernel",
+                    "machine/unkernel-wasm32",
                     "unkernel/doom-wasm"
                 ]
             },
