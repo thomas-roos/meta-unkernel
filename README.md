@@ -227,15 +227,15 @@ The web page serves these programs; the CLI needs `--wasi`, without which they
 exit with 126. See [unkernel's docs](https://unkernel.dev/sdk/wasi).
 
 With `DISTRO = "unkernel-wasm"` (configuration `wasm`: `...
-bitbake-setup.conf.json wasm machine/unkernel`) `core-image-minimal` has no
+bitbake-setup.conf.json wasm machine/unkernel-wasm32`) `core-image-minimal` has no
 aarch64 program at all: init, mdev, the shell and all commands are busybox as
 WebAssembly. Only unkernel's own base (kwbox, its initramfs) stays aarch64.
 
 ```sh
 bitbake core-image-minimal
-cd tmp/deploy/images/unkernel
+cd tmp/deploy/images/unkernel-wasm32
 node unkernel-web/unkernel/cli.mjs unkernel-kernel/unkernel.wasm --wasi --cpus 2 \
-  --distro core-image-minimal-unkernel.rootfs.erofs
+  --distro core-image-minimal-unkernel-wasm32.rootfs.erofs
 ```
 
 The CLI is the one built here: that of the 0.3.0 release is too old for it.
@@ -243,10 +243,8 @@ Root is `su` (empty password), as there is no sudo.
 
 How it works:
 
-- busybox is oe-core's, compiled against
-  `musl-wasm`: oe-core's musl with a wasm32 port, whose system calls go to the
-  guest's kernel through unkernel's import modules. `wasm-linux.bbclass` has
-  the compiler settings, for other programs.
+- busybox and musl are oe-core's. musl has a wasm32 port, whose system calls go
+  to the guest's kernel through unkernel's import modules.
 - `fork()` and `setjmp()`: Binaryen's Asyncify unwinds the stack into memory;
   the child is a new instance of the program that gets the parent's memory
   through a pipe. Asyncify makes code two to three times slower, so only the
@@ -263,7 +261,7 @@ Limits:
 
 - `fork()` loads the program's file again. Replace busybox while it runs, and
   the shells and the init that are running can start nothing any more: reboot.
-- No threads. `mmap()` of a file is a private copy (`MAP_PRIVATE`); `MAP_SHARED`
+- `mmap()` of a file is a private copy (`MAP_PRIVATE`); `MAP_SHARED`
   fails with `ENODEV`, and shared anonymous memory is not shared after a
   `fork()`. `long` has 32 bits, and ioctls whose structures hold pointers are
   not converted.
@@ -333,7 +331,11 @@ it needs, so `-lfoo` works as usual, but not `dlopen()`: no loadable modules.
 
 Limits that the ptests of other packages show, besides those above:
 
-- What waits for a thread waits for ever: `pthread_create()` fails.
+- Threads need a kernel with at least two CPUs; with one, `pthread_create()`
+  fails. Programs and threads together are limited to 256 at a time, about 20 MB
+  of the host's memory each; after that `pthread_create()` returns `EAGAIN`.
+- With threads, the handler of a signal to the whole process runs in the first
+  thread only. A blocked signal without a handler does its default at once.
 - A program that only computes hears a signal at its next system call. Only a
   signal that ends it, as `SIGKILL`, works at once.
 - Very deep recursion ends a program without an error it could handle: the
@@ -350,11 +352,11 @@ shows the display above the terminal.
 
 - LZDoom and not GZDoom, because it can draw in software: WebAssembly programs
   have no GL here.
-- `wasm-cmake.bbclass` builds CMake projects, C++ included: `libcxx-wasm` has
-  libc++ with WebAssembly's own exceptions. Exceptions and Asyncify exclude each
+- SDL2 is OE-Core's recipe with one patch: its evdev driver writes the picture
+  to `/dev/fb0`.
+- libc++ uses WebAssembly's own exceptions. These and Asyncify exclude each
   other, so a C++ program has no `fork()`, but `posix_spawn()` works.
-- `libsdl2-wasm` writes the picture to `/dev/fb0` and reads evdev devices.
-- No sound and no threads. The frame limiter and the parallel renderer are off.
+- The engine uses threads, so the kernel needs at least two CPUs. No sound.
 - WASD moves. In the page click the picture to capture the mouse, Esc frees it.
 
 At 640x480 it draws 320 to 450 frames per second with the CLI and 330 to 390 in
