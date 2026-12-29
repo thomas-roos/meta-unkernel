@@ -45,7 +45,7 @@
                     }
                 },
                 "branch": "master",
-                "rev": "c8b2b4cce8cf9fc932959b7f58ef89cdc4b74c77"
+                "rev": "d6c2ba0173fcf78886d969bdff268e29461b1214"
             },
             "path": "meta-openembedded"
         },
