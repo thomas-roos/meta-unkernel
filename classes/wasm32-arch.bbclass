@@ -73,6 +73,9 @@ ALLOW_EMPTY:python3-mmap:pn-python3:wasm32 = "1"
 ALLOW_EMPTY:python3-resource:pn-python3:wasm32 = "1"
 ALLOW_EMPTY:python3-syslog:pn-python3:wasm32 = "1"
 
+# A write-ahead log needs memory shared with a file. Without it SQLite keeps its rollback journal.
+CFLAGS:append:pn-sqlite3:wasm32 = " -DSQLITE_OMIT_WAL"
+
 # perl-cross builds a built-in module with "make static", which leaves out its .pm files.
 do_configure:append:pn-perl:wasm32() {
     sed -i 's/LINKTYPE=static static$/LINKTYPE=static/' ${B}/Makefile
