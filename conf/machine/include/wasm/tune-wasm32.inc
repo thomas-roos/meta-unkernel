@@ -1,4 +1,4 @@
-# WebAssembly with a memory of 32 bits, as programs of Linux: musl, static, no threads.
+# WebAssembly with a memory of 32 bits, as programs of Linux: musl, static.
 DEFAULTTUNE ?= "wasm32"
 
 TUNEVALID[wasm32] = "WebAssembly, 32 bits"

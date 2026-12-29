@@ -23,9 +23,9 @@ What a wasm module cannot do by itself:
 Upstream-Status: Pending [needs unkernel's import modules; to be discussed with unkernel first]
 Signed-off-by: Thomas Roos <thomas@roosesweb.de>
 ---
- arch/wasm32/atomic_arch.h              |   16 +
+ arch/wasm32/atomic_arch.h              |   80 +++
  arch/wasm32/bits/alltypes.h.in         |   18 +
- arch/wasm32/bits/fcntl.h               |   38 ++
+ arch/wasm32/bits/fcntl.h               |   38 +
  arch/wasm32/bits/fenv.h                |   22 +
  arch/wasm32/bits/float.h               |   16 +
  arch/wasm32/bits/ipcstat.h             |    1 +
@@ -34,55 +34,123 @@ Signed-off-by: Thomas Roos <thomas@roosesweb.de>
  arch/wasm32/bits/setjmp.h              |    1 +
  arch/wasm32/bits/shm.h                 |   31 +
  arch/wasm32/bits/signal.h              |  121 ++++
- arch/wasm32/bits/syscall.h.in          |  319 ++++++++++
+ arch/wasm32/bits/syscall.h.in          |  319 +++++++++
  arch/wasm32/bits/user.h                |    2 +
  arch/wasm32/crt_arch.h                 |    1 +
  arch/wasm32/kstat.h                    |    0
- arch/wasm32/pthread_arch.h             |    7 +
+ arch/wasm32/pthread_arch.h             |    8 +
  arch/wasm32/reloc.h                    |    4 +
  arch/wasm32/syscall_arch.h             |   17 +
  configure                              |    1 +
  crt/wasm32/main3.c                     |    9 +
- src/env/wasm32/__init_tls.c            |   30 +
+ src/env/wasm32/__init_tls.c            |   41 ++
  src/env/wasm32/__libc_start_main.c     |   53 ++
  src/env/wasm32/__main_argc_argv.c      |    8 +
  src/env/wasm32/__set_thread_area.c     |    7 +
- src/internal/wasm32/posix-proc.h       |  152 +++++
- src/internal/wasm32/syscall.c          | 1070 ++++++++++++++++++++++++++++++++
+ src/internal/wasm32/posix-proc.h       |  154 ++++
+ src/internal/wasm32/syscall.c          | 1207 ++++++++++++++++++++++++++++++++
  src/internal/wasm32/unkernel-linux.h   |  100 +++
- src/internal/wasm32/wasm.h             |   45 ++
+ src/internal/wasm32/wasm.h             |   66 ++
+ src/linux/wasm32/setgroups.c           |    9 +
  src/misc/wasm32/syscall.c              |   19 +
  src/network/wasm32/recvmmsg.c          |   34 +
  src/network/wasm32/sendmmsg.c          |   17 +
- src/process/wasm32/_Fork.c             |   13 +
+ src/process/wasm32/_Fork.c             |   44 ++
  src/process/wasm32/posix_spawn.c       |   59 ++
  src/process/wasm32/posix_spawnp.c      |   31 +
  src/process/wasm32/vfork.c             |    7 +
- src/setjmp/wasm32/setjmp.c             |  341 ++++++++++
+ src/setjmp/wasm32/setjmp.c             |  402 +++++++++++
  src/setjmp/wasm32/unwind.c             |   40 ++
  src/signal/wasm32/siglongjmp.c         |    8 +
  src/signal/wasm32/sigsetjmp.c          |    1 +
  src/string/wasm32/memcpy.c             |    2 +
  src/string/wasm32/memmove.c            |    2 +
  src/string/wasm32/memset.c             |    2 +
- src/thread/wasm32/pthread_cancel.c     |   17 +
+ src/thread/wasm32/__unmapself.c        |    9 +
+ src/thread/wasm32/clone.c              |  160 +++++
+ src/thread/wasm32/pthread_cancel.c     |   55 ++
  src/thread/wasm32/pthread_getattr_np.c |   15 +
- 44 files changed, 2733 insertions(+)
+ src/unistd/wasm32/setxid.c             |   91 +++
+ 48 files changed, 3368 insertions(+)
 
 diff --git a/arch/wasm32/atomic_arch.h b/arch/wasm32/atomic_arch.h
 new file mode 100644
-index 0000000..ec995d9
+index 0000000..ff1dd2d
 --- /dev/null
 +++ b/arch/wasm32/atomic_arch.h
-@@ -0,0 +1,16 @@
-+/* One thread. */
+@@ -0,0 +1,80 @@
++/*
++ * Plain operations until there is a second thread: malloc() alone has several
++ * for each block, and an atomic one takes ten times as long. Set for good by
++ * __clone(), before that thread runs.
++ */
++extern hidden int __wasm_threaded;
++
 +#define a_cas a_cas
 +static inline int a_cas(volatile int *p, int t, int s)
 +{
-+	int old = *p;
-+	if (old == t) *p = s;
-+	return old;
++	if (!__wasm_threaded) {
++		int old = *p;
++		if (old == t) *p = s;
++		return old;
++	}
++	return __sync_val_compare_and_swap(p, t, s);
 +}
++#define a_swap a_swap
++static inline int a_swap(volatile int *p, int v)
++{
++	if (!__wasm_threaded) {
++		int old = *p;
++		*p = v;
++		return old;
++	}
++	return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST);
++}
++#define a_fetch_add a_fetch_add
++static inline int a_fetch_add(volatile int *p, int v)
++{
++	if (!__wasm_threaded) {
++		int old = *p;
++		*p = old + (unsigned)v;
++		return old;
++	}
++	return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST);
++}
++#define a_fetch_and a_fetch_and
++static inline int a_fetch_and(volatile int *p, int v)
++{
++	if (!__wasm_threaded) {
++		int old = *p;
++		*p = old & v;
++		return old;
++	}
++	return __atomic_fetch_and(p, v, __ATOMIC_SEQ_CST);
++}
++#define a_fetch_or a_fetch_or
++static inline int a_fetch_or(volatile int *p, int v)
++{
++	if (!__wasm_threaded) {
++		int old = *p;
++		*p = old | v;
++		return old;
++	}
++	return __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST);
++}
++#define a_store a_store
++static inline void a_store(volatile int *p, int v)
++{
++	if (!__wasm_threaded) {
++		*p = v;
++		return;
++	}
++	__atomic_store_n(p, v, __ATOMIC_SEQ_CST);
++}
++#define a_barrier a_barrier
++static inline void a_barrier(void)
++{
++	__atomic_thread_fence(__ATOMIC_SEQ_CST);
++}
++#define a_spin a_barrier
 +#define a_crash a_crash
 +static inline void a_crash(void)
 +{
@@ -780,11 +848,12 @@ new file mode 100644
 index 0000000..e69de29
 diff --git a/arch/wasm32/pthread_arch.h b/arch/wasm32/pthread_arch.h
 new file mode 100644
-index 0000000..bbcd404
+index 0000000..39723f3
 --- /dev/null
 +++ b/arch/wasm32/pthread_arch.h
-@@ -0,0 +1,7 @@
-+extern hidden uintptr_t __wasm_tp;
+@@ -0,0 +1,8 @@
++/* Each thread is an instance with a __tls_base of its own. */
++extern hidden _Thread_local uintptr_t __wasm_tp;
 +static inline uintptr_t __get_tp(void)
 +{
 +	return __wasm_tp;
@@ -853,16 +922,21 @@ index 0000000..f45499e
 +}
 diff --git a/src/env/wasm32/__init_tls.c b/src/env/wasm32/__init_tls.c
 new file mode 100644
-index 0000000..27bee10
+index 0000000..8b54f63
 --- /dev/null
 +++ b/src/env/wasm32/__init_tls.c
-@@ -0,0 +1,30 @@
-+/* No thread-local storage: one thread, and no program headers to find it with. */
+@@ -0,0 +1,41 @@
++/*
++ * The linker lays out thread-local storage, and sets up the first thread's
++ * where it has it. The others have theirs below their struct pthread, which
++ * dtv points to: __clone() has the new thread fill it.
++ */
 +#include "pthread_impl.h"
 +#include "libc.h"
 +#include "syscall.h"
 +
 +volatile int __thread_list_lock;
++hidden int __wasm_threaded;
 +static struct pthread self;
 +
 +int __init_tp(void *p)
@@ -870,8 +944,9 @@ index 0000000..27bee10
 +	pthread_t td = p;
 +	td->self = td;
 +	__set_thread_area(p);
++	libc.can_do_threads = 1;
 +	td->detach_state = DT_JOINABLE;
-+	td->tid = 1; /* any but 0, which locks take for no one */
++	td->tid = 1; /* any but 0, which locks take for no one, and another thread's */
 +	td->locale = &libc.global_locale;
 +	td->robust_list.head = &td->robust_list.head;
 +	td->next = td->prev = td;
@@ -880,11 +955,16 @@ index 0000000..27bee10
 +
 +void *__copy_tls(unsigned char *mem)
 +{
-+	return 0;
++	pthread_t td = (void *)((uintptr_t)(mem + libc.tls_size - sizeof(*td)) & -16);
++	uintptr_t align = __builtin_wasm_tls_align();
++
++	td->dtv = (void *)(((uintptr_t)mem + align) & -align);
++	return td;
 +}
 +
 +void __init_tls(size_t *aux)
 +{
++	libc.tls_size = __builtin_wasm_tls_size() + __builtin_wasm_tls_align() + sizeof(struct pthread) + 32;
 +	__init_tp(&self);
 +}
 diff --git a/src/env/wasm32/__libc_start_main.c b/src/env/wasm32/__libc_start_main.c
@@ -962,23 +1042,23 @@ index 0000000..803a106
 +}
 diff --git a/src/env/wasm32/__set_thread_area.c b/src/env/wasm32/__set_thread_area.c
 new file mode 100644
-index 0000000..0c7fb72
+index 0000000..6bce76b
 --- /dev/null
 +++ b/src/env/wasm32/__set_thread_area.c
 @@ -0,0 +1,7 @@
 +#include "pthread_impl.h"
-+hidden uintptr_t __wasm_tp;
++hidden _Thread_local uintptr_t __wasm_tp;
 +int __set_thread_area(void *p)
 +{
 +	__wasm_tp = (uintptr_t)p;
-+	return 1; /* no threads */
++	return 0;
 +}
 diff --git a/src/internal/wasm32/posix-proc.h b/src/internal/wasm32/posix-proc.h
 new file mode 100644
-index 0000000..ad7862b
+index 0000000..1998d44
 --- /dev/null
 +++ b/src/internal/wasm32/posix-proc.h
-@@ -0,0 +1,152 @@
+@@ -0,0 +1,154 @@
 +/* SPDX-License-Identifier: MIT */
 +/* Copyright (C) 2026 Pooya Parsa <pooya@pi0.io> */
 +/*
@@ -1124,6 +1204,8 @@ index 0000000..ad7862b
 + * not read or write it. Close it as any other.
 + */
 +PP_IMPORT("sigfd") int32_t pp_sigfd(int32_t *fd);
++/* A thread of this program, which shares its memory and begins at its export wasi_thread_start(0, arg). */
++PP_IMPORT("thread") int32_t pp_thread(uint32_t arg, int32_t *tid);
 +
 +/* A pipe: fds[0] is its reading end, fds[1] its writing end. */
 +PP_IMPORT("pipe") int32_t pp_pipe(int32_t fds[2]);
@@ -1133,10 +1215,10 @@ index 0000000..ad7862b
 +#endif
 diff --git a/src/internal/wasm32/syscall.c b/src/internal/wasm32/syscall.c
 new file mode 100644
-index 0000000..6dd0b92
+index 0000000..17fab04
 --- /dev/null
 +++ b/src/internal/wasm32/syscall.c
-@@ -0,0 +1,1070 @@
+@@ -0,0 +1,1207 @@
 +/*
 + * Linux's system calls for a WebAssembly program: those that wait for data
 + * (read, write) are WASI's, the others go to the guest's kernel through
@@ -1170,10 +1252,11 @@ index 0000000..6dd0b92
 +#include "libc.h"
 +#include "syscall.h"
 +#include "ksigaction.h"
++#include "pthread_impl.h"
 +#include "wasm.h"
 +
 +/* arm64's numbers of calls that 32-bit Linux has with another name. */
-+enum { NR_ppoll = 73, NR_kill = 129 };
++enum { NR_ppoll = 73, NR_kill = 129, NR_tkill = 130 };
 +
 +typedef long long arg;
 +#define P(a) ((void *)(uintptr_t)(a))
@@ -1195,10 +1278,10 @@ index 0000000..6dd0b92
 +}
 +
 +/* A call whose pointers need no more than their size. */
-+enum { I, S, IN, OUT, INOUT, INN, OUTN, INOUTN };
++enum { I, W, S, IN, OUT, INOUT, INN, OUTN, INOUTN };
 +struct rule {
 +	short nr, n;
-+	struct { unsigned char how, k; unsigned short size; } a[6]; /* INN...: argument `k` counts elements of `size` */
++	struct { unsigned char how, k; unsigned short size; } a[6]; /* W: 64 bits wide; INN...: argument `k` counts elements of `size` */
 +};
 +static const struct rule rules[] = {
 +	{ SYS_getcwd, 2, { { OUTN, 1, 1 }, { I } } },
@@ -1219,9 +1302,9 @@ index 0000000..6dd0b92
 +	{ SYS_umount2, 2, { { S }, { I } } },
 +	{ SYS_mount, 5, { { S }, { S }, { S }, { I }, { S } } },
 +	{ SYS_pivot_root, 2, { { S }, { S } } },
-+	{ SYS_truncate64, 2, { { S }, { I } } },
-+	{ SYS_ftruncate64, 2, { { I }, { I } } },
-+	{ SYS_fallocate, 4, { { I }, { I }, { I }, { I } } },
++	{ SYS_truncate64, 2, { { S }, { W } } },
++	{ SYS_ftruncate64, 2, { { I }, { W } } },
++	{ SYS_fallocate, 4, { { I }, { I }, { W }, { W } } },
 +	{ SYS_setxattr, 5, { { S }, { S }, { INN, 3, 1 }, { I }, { I } } },
 +	{ SYS_lsetxattr, 5, { { S }, { S }, { INN, 3, 1 }, { I }, { I } } },
 +	{ SYS_fsetxattr, 5, { { I }, { S }, { INN, 3, 1 }, { I }, { I } } },
@@ -1235,6 +1318,7 @@ index 0000000..6dd0b92
 +	{ SYS_lremovexattr, 2, { { S }, { S } } },
 +	{ SYS_fremovexattr, 2, { { I }, { S } } },
 +	{ SYS_copy_file_range, 6, { { I }, { INOUT, 0, 8 }, { I }, { INOUT, 0, 8 }, { I }, { I } } },
++	{ SYS_sendfile, 4, { { I }, { I }, { INOUT, 0, 8 }, { I } } },
 +	{ SYS_splice, 6, { { I }, { INOUT, 0, 8 }, { I }, { INOUT, 0, 8 }, { I }, { I } } },
 +	{ SYS_memfd_create, 2, { { S }, { I } } },
 +	{ SYS_unshare, 1, { { I } } },
@@ -1331,6 +1415,7 @@ index 0000000..6dd0b92
 +	{ SYS_timerfd_gettime64, 2, { { I }, { OUT, 0, 32 } } },
 +	{ NR_ppoll, 5, { { INOUTN, 1, 8 }, { I }, { IN, 0, 16 }, { I }, { I } } },
 +	{ NR_kill, 2, { { I }, { I } } },
++	{ NR_tkill, 2, { { I }, { I } } },
 +};
 +
 +static long linux(long nr, arg a, arg b, arg c, arg d, arg e, arg f)
@@ -1345,6 +1430,7 @@ index 0000000..6dd0b92
 +		int how = r->a[i].how;
 +
 +		if (how == I) u[i] = ul_imm((long)v[i] == v[i] || (unsigned long)v[i] != v[i] ? v[i] : (long)v[i]);
++		else if (how == W) u[i] = ul_imm(v[i]);
 +		else if (!P(v[i])) u[i] = ul_imm(0);
 +		else if (how == S) u[i] = ul_str((char *)P(v[i]));
 +		else if (how <= INOUT) u[i] = (struct ul_arg){ how - IN + UL_IN, r->a[i].size, (uint32_t)v[i] };
@@ -1370,6 +1456,18 @@ index 0000000..6dd0b92
 +static struct hole { struct hole *next; size_t size; } *holes;
 +extern unsigned char __heap_base[];
 +static size_t top, brk_at, brk_end;
++/* Not LOCK(): that does nothing any more when the last thread but one gives back its stack. 2: someone waits. */
++static volatile int memory_lock;
++hidden void __wasm_memory_lock(void)
++{
++	if (a_cas(&memory_lock, 0, 1))
++		while (a_swap(&memory_lock, 2)) __builtin_wasm_memory_atomic_wait32((int *)&memory_lock, 2, -1);
++}
++hidden void __wasm_memory_unlock(void)
++{
++	if (a_swap(&memory_lock, 0) == 2) __builtin_wasm_memory_atomic_notify((int *)&memory_lock, 1);
++}
++#define LOCKED(x) ({ __wasm_memory_lock(); __typeof__(x) r_ = (x); __wasm_memory_unlock(); r_; })
 +
 +static size_t grow(size_t n)
 +{
@@ -1381,6 +1479,10 @@ index 0000000..6dd0b92
 +	if (at + n > have && __builtin_wasm_memory_grow(0, (at + n - have + 0xffff) >> 16) == (size_t)-1) return 0;
 +	top += n;
 +	return at;
++}
++hidden size_t __wasm_memory_end(void)
++{
++	return __wasm_threaded && top ? (top + 0xffff) & -0x10000 : __builtin_wasm_memory_size(0) << 16;
 +}
 +static long map(size_t n)
 +{
@@ -1416,6 +1518,10 @@ index 0000000..6dd0b92
 +	}
 +	return 0;
 +}
++hidden long __wasm_unmap(size_t at, size_t n)
++{
++	return LOCKED(unmap(at, n));
++}
 +hidden long __wasm_syscall(long, long long, long long, long long, long long, long long, long long);
 +/* A private mapping of a file is a copy. A shared one would have to follow the file: not here. */
 +static long map_file(size_t n, int flags, int fd, unsigned long page)
@@ -1425,13 +1531,13 @@ index 0000000..6dd0b92
 +
 +	if ((flags & MAP_FIXED) || !n) return -EINVAL;
 +	if ((flags & MAP_TYPE) != MAP_PRIVATE) return -ENODEV;
-+	at = map(n);
++	at = LOCKED(map(n));
 +	if ((unsigned long)at > -4096ul) return at;
 +	while (got < n) {
 +		r = __wasm_syscall(SYS_pread64, fd, at + got, n - got, page * 4096ll + got, 0, 0);
 +		if (r == -EINTR) continue;
 +		if (r < 0) {
-+			unmap(at, n);
++			__wasm_unmap(at, n);
 +			return r == -ESPIPE ? -ENODEV : r;
 +		}
 +		if (!r) break;
@@ -1460,7 +1566,10 @@ index 0000000..6dd0b92
 + * stay where they are until they are not.
 + */
 +static struct k_sigaction action[_NSIG];
-+static uint64_t blocked, caught, asked, taken;
++static _Thread_local uint64_t blocked;
++static uint64_t caught, asked, taken;
++/* A thread's own, from pthread_kill(): others set them. The first thread's are the process'. */
++static _Thread_local uint64_t own;
 +static int pid;
 +#define BIT(sig) (1ull << ((sig) - 1))
 +
@@ -1515,7 +1624,7 @@ index 0000000..6dd0b92
 +	return r;
 +}
 +
-+int __wasm_handlers;
++hidden _Thread_local int __wasm_handlers;
 +
 +/* shortcut: only the number of a signal is known, not where it is from, until the kernel hands over its siginfo. A signal that
 + * timer_create() was given counts as the timer's: util-linux' and others' handlers look for that. */
@@ -1532,22 +1641,68 @@ index 0000000..6dd0b92
 +	return si;
 +}
 +
++/* The signals of `mask` that came: the process' go to `taken`, where every thread finds them, a thread's are in `own`. */
++static uint64_t came(uint64_t mask, int process)
++{
++	uint64_t new = 0;
++
++	if (process) {
++		if (caught & mask) pp_sigtake(caught & mask, &new);
++		if (new) __atomic_fetch_or(&taken, new, __ATOMIC_SEQ_CST);
++		new = __atomic_load_n(&taken, __ATOMIC_SEQ_CST);
++	}
++	return (new | __atomic_load_n(&own, __ATOMIC_SEQ_CST)) & mask;
++}
++/* Whether this thread is the one that has `sig` now. */
++static int took(int sig)
++{
++	return !!((__atomic_fetch_and(&own, ~BIT(sig), __ATOMIC_SEQ_CST) | __atomic_fetch_and(&taken, ~BIT(sig), __ATOMIC_SEQ_CST)) & BIT(sig));
++}
++
++/* For a thread's own signals and pthread_cancel(): what it waits for ends with EINTR. */
++void __wasm_wake(int tid)
++{
++	LINUX(NR_tkill, tid, 33);
++}
++static long to_thread(int tid, int sig)
++{
++	pthread_t self = __pthread_self(), td = self;
++	void (*h)(int);
++	uint64_t *p;
++
++	if (sig < 0 || sig >= _NSIG) return -EINVAL;
++	__tl_lock();
++	while (td->tid != tid && (td = td->next) != self);
++	if (td->tid != tid || tid == 1) {
++		/* The first thread, which has this number here, or not one of this program's. */
++		__tl_unlock();
++		return 1;
++	}
++	h = sig ? action[sig].handler : SIG_IGN;
++	if (h != SIG_DFL && h != SIG_IGN) {
++		/* Thread-local variables are at the same place in each thread's. */
++		p = (void *)((char *)td->dtv + ((char *)&own - (char *)__builtin_wasm_tls_base()));
++		__atomic_fetch_or(p, BIT(sig), __ATOMIC_SEQ_CST);
++		if (td != self) __wasm_wake(tid);
++	}
++	__tl_unlock();
++	/* A default is the whole process'. */
++	return h == SIG_DFL;
++}
++
 +/* Runs the handlers of what came. 0: none ran; 1: only such as let a call go on (SA_RESTART); 2: others. */
 +static int deliver(void)
 +{
 +	int ran = 0, e = errno;
-+	uint64_t new = 0;
++	uint64_t new;
 +
-+	if (caught & ~blocked) {
-+		pp_sigtake(caught & ~blocked, &new);
-+		taken |= new;
-+	}
-+	while (taken & ~blocked) {
-+		int sig = __builtin_ctzll(taken & ~blocked) + 1;
++	/* shortcut: the process' signals are the first thread's; one that only the others leave unblocked waits. */
++	while ((new = came(~blocked, !__wasm_thread))) {
++		int sig = __builtin_ctzll(new) + 1;
 +		struct k_sigaction k = action[sig];
 +		uint64_t mask, old = blocked;
 +
-+		taken &= ~BIT(sig);
++		if (!took(sig)) continue;
 +		if (k.handler == SIG_IGN) continue;
 +		if (k.handler == SIG_DFL) {
 +			/* Caught only for sigtimedwait(): now it does what it does. */
@@ -1572,12 +1727,10 @@ index 0000000..6dd0b92
 +		}
 +		__wasm_handlers--;
 +		blocked = old;
-+		if (caught & ~blocked) {
-+			pp_sigtake(caught & ~blocked, &new);
-+			taken |= new;
-+		}
 +	}
 +	errno = e;
++	/* pthread_cancel() woke it. */
++	if (__pthread_self()->cancel && __pthread_self()->canceldisable != PTHREAD_CANCEL_DISABLE) return 2;
 +	return ran > 1 ? 2 : ran;
 +}
 +/* For a program that computes long between system calls. */
@@ -1591,6 +1744,45 @@ index 0000000..6dd0b92
 +	uint64_t t = 0;
 +	__wasi_clock_time_get(clock, 1, &t);
 +	return t;
++}
++
++/*
++ * Between the threads of this program, whose memory no other program has: so
++ * wasm's own instructions. They end with no signal, so the wait is cut into
++ * pieces, to look for one (the first thread) or for a pthread_cancel().
++ */
++#define SLICE 20000000
++static long futex(int *at, int op, int val, const long long *ts)
++{
++	pthread_t self = __pthread_self();
++	uint64_t end = 0, left = SLICE;
++
++	switch (op & 127) {
++	case FUTEX_WAKE:
++		return __builtin_wasm_memory_atomic_notify(at, val);
++	case FUTEX_REQUEUE:
++		/* The one it is for takes the lock itself, when it is awake. */
++		return __builtin_wasm_memory_atomic_notify(at, 1);
++	case FUTEX_WAIT:
++		break;
++	default:
++		return -ENOSYS;
++	}
++	if (ts) end = now(1) + ts[0] * 1000000000 + ts[1];
++	for (;;) {
++		if (ts) {
++			uint64_t t = now(1);
++
++			if (t >= end) return -ETIMEDOUT;
++			left = end - t < SLICE ? end - t : SLICE;
++		}
++		switch (__builtin_wasm_memory_atomic_wait32(at, val, left)) {
++		case 0: return 0;
++		case 1: return -EAGAIN;
++		}
++		if (caught && deliver() > 1) return -EINTR;
++		if (self->cancel && self->canceldisable != PTHREAD_CANCEL_DISABLE) return -EINTR;
++	}
 +}
 +
 +/* poll() until `end` (now(1); 0: never), or a handler ran (-EINTR). */
@@ -1787,9 +1979,9 @@ index 0000000..6dd0b92
 +static long mark(long fd, int on)
 +{
 +	if (fd >= 0 && fd < WASM_FDS) {
-+		opened[fd / 32] |= 1u << fd % 32;
-+		if (on) __wasm_cloexec[fd / 32] |= 1u << fd % 32;
-+		else __wasm_cloexec[fd / 32] &= ~(1u << fd % 32);
++		a_or((int *)opened + fd / 32, 1u << fd % 32);
++		if (on) a_or((int *)__wasm_cloexec + fd / 32, 1u << fd % 32);
++		else a_and((int *)__wasm_cloexec + fd / 32, ~(1u << fd % 32));
 +	}
 +	return fd;
 +}
@@ -1822,6 +2014,7 @@ index 0000000..6dd0b92
 +static char name[16]; /* by prctl() */
 +void __wasm_after_fork(void)
 +{
++	__wasm_ids_lock[0] = 0;
 +	if (*name) __wasm_syscall(SYS_prctl, PR_SET_NAME, (uint32_t)name, 0, 0, 0, 0);
 +	pid = 0;
 +	taken = 0;
@@ -1872,7 +2065,7 @@ index 0000000..6dd0b92
 +		/* A program that closes all it does not know, as Python's subprocess. */
 +		if (foreign(a)) return -EBADF;
 +		mark(a, 0);
-+		if (a >= 0 && a < WASM_FDS) opened[a / 32] &= ~(1u << a % 32);
++		if (a >= 0 && a < WASM_FDS) a_and((int *)opened + a / 32, ~(1u << a % 32));
 +		return LINUX(nr, a);
 +	case SYS_close_range: {
 +		uint32_t first = a, last = (uint32_t)b < HELPER_FD ? b : HELPER_FD - 1;
@@ -1932,16 +2125,18 @@ index 0000000..6dd0b92
 +		return r;
 +	case SYS_ioctl: return do_ioctl(a, b, c);
 +
-+	case SYS_mmap2: return d & MAP_ANONYMOUS ? d & MAP_FIXED ? -EINVAL : map(b) : map_file(b, d, e, f);
-+	case SYS_munmap: return unmap(a, b);
-+	case SYS_brk: return do_brk(a);
++	case SYS_mmap2: return d & MAP_ANONYMOUS ? d & MAP_FIXED ? -EINVAL : LOCKED(map(b)) : map_file(b, d, e, f);
++	case SYS_munmap: return __wasm_unmap(a, b);
++	case SYS_brk: return LOCKED(do_brk(a));
 +	case SYS_madvise:
 +	case SYS_mprotect:
 +	case SYS_membarrier:
 +	case SYS_set_robust_list:
 +	case SYS_fadvise64_64: return 0;
-+	case SYS_futex_time64: return (b & 127) == 1 ? 0 : -EAGAIN; /* no one else is there */
++	case SYS_futex_time64: return futex(P(a), b, c, P(d));
 +	case SYS_set_tid_address:
++		if (__wasm_thread) __wasm_clear_tid(P(a));
++		/* fallthrough */
 +	case SYS_getpid: return pid ? pid : (pid = ul_syscall(SYS_getpid, 0, 0));
 +	case SYS_prctl:
 +		switch (a) {
@@ -1976,6 +2171,14 @@ index 0000000..6dd0b92
 +	case SYS_getrandom:
 +		return __wasi_random_get(P(a), b) ? -EIO : b;
 +	case SYS_exit:
++		if (__wasm_thread) __wasm_thread_exit();
++		if (libc.threads_minus_1 >= 0 && libc.need_locks > 0) {
++			/* The first one: the program goes on, until the last calls exit(). */
++			a_store(&__thread_list_lock, 0);
++			__builtin_wasm_memory_atomic_notify((int *)&__thread_list_lock, 1);
++			for (;;) __builtin_wasm_memory_atomic_wait32(&(int){ 0 }, 0, -1);
++		}
++		/* fallthrough */
 +	case SYS_exit_group: __wasi_proc_exit(a & 255);
 +
 +	case SYS_rt_sigaction: return do_sigaction(a, P(b), P(c));
@@ -1991,10 +2194,7 @@ index 0000000..6dd0b92
 +		if (b) *(stack_t *)P(b) = (stack_t){ .ss_flags = SS_DISABLE };
 +		return 0;
 +	case SYS_rt_sigpending: {
-+		uint64_t n = 0;
-+		if (caught & blocked) pp_sigtake(caught & blocked, &n);
-+		taken |= n;
-+		n = taken & blocked;
++		uint64_t n = came(blocked, 1);
 +		memcpy(P(a), &n, 8);
 +		return 0;
 +	}
@@ -2006,24 +2206,34 @@ index 0000000..6dd0b92
 +		return r;
 +	}
 +	case SYS_rt_sigtimedwait_time64: {
-+		uint64_t s, end = 0, n = 0;
++		uint64_t s, end = 0, n;
 +		long long *ts = P(c);
 +		memcpy(&s, P(a), 8);
 +		if (ts) end = now(1) + ts[0] * 1000000000 + ts[1];
 +		for (int i = 1; i < 32; i++)
 +			if ((s & BIT(i)) && !(caught & BIT(i)) && i != SIGKILL && i != SIGSTOP) set_how(i, (void (*)(int))2);
 +		for (;;) {
-+			if (caught & s) pp_sigtake(caught & s, &n);
-+			taken |= n;
-+			if (taken & s) {
-+				int sig = __builtin_ctzll(taken & s) + 1;
-+				taken &= ~BIT(sig);
++			/* SIGTIMER, of a thread that timer_create() made: the host has it for each thread, and it is not the process'. */
++			if (s == BIT(32)) {
++				pp_sigtake(s, &n);
++				if (n) {
++					if (b) *(siginfo_t *)P(b) = (siginfo_t){ .si_signo = 32, .si_code = SI_TIMER };
++					return 32;
++				}
++			}
++			n = came(s, s != BIT(32));
++			if (n) {
++				int sig = __builtin_ctzll(n) + 1;
++				if (!took(sig)) continue;
 +				if (b) *(siginfo_t *)P(b) = info_of(sig);
 +				return sig;
 +			}
 +			if (ts && now(1) >= end) return -EAGAIN;
-+			long long left = ts ? end - now(1) : 0, t[2] = { left / 1000000000, left % 1000000000 };
-+			LINUX(NR_ppoll, 0, 0, ts ? (long)t : 0, 0, 8);
++			long long left = ts ? end - now(1) : 0;
++			/* The process' signals end only the first thread's calls. */
++			if (__wasm_thread && (!ts || left > SLICE)) left = SLICE;
++			long long t[2] = { left / 1000000000, left % 1000000000 };
++			LINUX(NR_ppoll, 0, 0, ts || __wasm_thread ? (long)t : 0, 0, 8);
 +			if (deliver()) return -EINTR;
 +		}
 +	}
@@ -2041,10 +2251,15 @@ index 0000000..6dd0b92
 +		}
 +		return r;
 +
-+	case SYS_tkill:
 +	case SYS_tgkill:
-+		if (nr == SYS_tgkill) b = c;
-+		a = call(SYS_getpid, 0, 0, 0, 0, 0, 0);
++		a = b;
++		b = c;
++		/* fallthrough */
++	case SYS_tkill:
++		if (__wasm_threaded && (r = to_thread(a, b)) <= 0) return r;
++		r = call(SYS_getpid, 0, 0, 0, 0, 0, 0);
++		if (a != 1 && a != r && !__wasm_threaded) return LINUX(NR_tkill, a, b);
++		a = r;
 +		/* fallthrough */
 +	case SYS_kill:
 +		return LINUX(NR_kill, a, b);
@@ -2149,7 +2364,8 @@ index 0000000..6dd0b92
 +		k.notify = e->notify;
 +		k.tid = e->tid;
 +		r = LINUX(nr, a, (long)&k, c);
-+		if (!r && k.notify != SIGEV_NONE && k.signo > 0 && k.signo < _NSIG) {
++		/* SIGTIMER from timer_delete() is not from the timer. */
++		if (!r && k.notify != SIGEV_NONE && k.signo > 0 && k.signo < _NSIG && k.signo != 32) {
 +			timed |= BIT(k.signo);
 +			timer_value[k.signo] = e->value;
 +		}
@@ -2202,7 +2418,10 @@ index 0000000..6dd0b92
 +
 +hidden long __wasm_syscall(long nr, long long a, long long b, long long c, long long d, long long e, long long f)
 +{
-+	long r = call(nr, a, b, c, d, e, f);
++	long r;
++
++	if (__wasm_ids_seen != __wasm_ids_made) __wasm_ids_follow();
++	r = call(nr, a, b, c, d, e, f);
 +
 +	if (caught) deliver();
 +	return r;
@@ -2315,13 +2534,14 @@ index 0000000..45a4bd7
 +#endif
 diff --git a/src/internal/wasm32/wasm.h b/src/internal/wasm32/wasm.h
 new file mode 100644
-index 0000000..efab889
+index 0000000..c543a55
 --- /dev/null
 +++ b/src/internal/wasm32/wasm.h
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,66 @@
 +/* The host's functions, and what the port's files share. */
 +#ifndef WASM_H
 +#define WASM_H
++#include <stddef.h>
 +#include <stdint.h>
 +#include <features.h>
 +#include "posix-proc.h"
@@ -2362,8 +2582,43 @@ index 0000000..efab889
 +hidden int __wasm_catch(int (*f)(double));
 +hidden long __wasm_fork(void);
 +/* How many signal handlers run: fork() and setjmp() cannot save the stack below one. */
-+extern hidden int __wasm_handlers;
++extern hidden _Thread_local int __wasm_handlers;
++/* src/thread/wasm32/clone.c: this is not the first thread; the end of one that is not; what its end sets to 0. */
++extern hidden _Thread_local int __wasm_thread;
++hidden _Noreturn void __wasm_thread_exit(void);
++hidden void __wasm_clear_tid(int *);
++hidden void __wasm_last(void *, size_t);
++hidden void __wasm_wake(int tid);
++/* src/unistd/wasm32/setxid.c: changes of ids that all threads make, and how many of them this one has made. */
++extern hidden volatile int __wasm_ids_made, __wasm_ids_lock[1];
++extern hidden _Thread_local int __wasm_ids_seen;
++struct change;
++hidden void __wasm_ids_follow(void);
++hidden struct change *__wasm_ids_get(int *);
++hidden void __wasm_ids_set(struct change *, int);
++hidden long __wasm_ids(int, int, int, int, const unsigned *);
++/* Of mmap() and munmap(): held while a fork() copies the memory. */
++hidden void __wasm_memory_lock(void);
++hidden void __wasm_memory_unlock(void);
++hidden long __wasm_unmap(size_t, size_t);
++/* The end of the memory in use. With threads there is more: all_memory() in clone.c. */
++hidden size_t __wasm_memory_end(void);
 +#endif
+diff --git a/src/linux/wasm32/setgroups.c b/src/linux/wasm32/setgroups.c
+new file mode 100644
+index 0000000..7d1e44d
+--- /dev/null
++++ b/src/linux/wasm32/setgroups.c
+@@ -0,0 +1,9 @@
++#define _GNU_SOURCE
++#include <grp.h>
++#include "syscall.h"
++#include "../../internal/wasm32/wasm.h"
++
++int setgroups(size_t count, const gid_t list[])
++{
++	return __syscall_ret(count > 65536 ? -EINVAL : __wasm_ids(SYS_setgroups, count, 0, 0, list));
++}
 diff --git a/src/misc/wasm32/syscall.c b/src/misc/wasm32/syscall.c
 new file mode 100644
 index 0000000..927f0d8
@@ -2454,22 +2709,53 @@ index 0000000..7f67aec
 +}
 diff --git a/src/process/wasm32/_Fork.c b/src/process/wasm32/_Fork.c
 new file mode 100644
-index 0000000..2d23300
+index 0000000..cefbf1f
 --- /dev/null
 +++ b/src/process/wasm32/_Fork.c
-@@ -0,0 +1,13 @@
+@@ -0,0 +1,44 @@
 +#include <unistd.h>
++#include <signal.h>
 +#include "syscall.h"
++#include "libc.h"
++#include "lock.h"
++#include "pthread_impl.h"
++#include "aio_impl.h"
 +#include "fork_impl.h"
 +#include "../../internal/wasm32/wasm.h"
 +
++static void dummy(int x) { }
++weak_alias(dummy, __aio_atfork);
++
++/* The child's one thread is its first, whichever of this process it was. */
 +void __post_Fork(int ret)
 +{
++	if (!ret) {
++		pthread_t self = __pthread_self();
++		self->tid = 1;
++		self->robust_list.off = 0;
++		self->robust_list.pending = 0;
++		self->next = self->prev = self;
++		__thread_list_lock = 0;
++		libc.threads_minus_1 = 0;
++		if (libc.need_locks) libc.need_locks = -1;
++		__wasm_thread = 0;
++	}
++	__wasm_memory_unlock();
++	UNLOCK(__abort_lock);
++	if (!ret) __aio_atfork(1);
 +}
 +
 +pid_t _Fork(void)
 +{
-+	return __syscall_ret(__wasm_fork());
++	pid_t ret;
++	sigset_t set;
++	__block_all_sigs(&set);
++	LOCK(__abort_lock);
++	__wasm_memory_lock();
++	ret = __wasm_fork();
++	__post_Fork(ret);
++	__restore_sigs(&set);
++	return __syscall_ret(ret);
 +}
 diff --git a/src/process/wasm32/posix_spawn.c b/src/process/wasm32/posix_spawn.c
 new file mode 100644
@@ -2588,10 +2874,10 @@ index 0000000..9ba8838
 +}
 diff --git a/src/setjmp/wasm32/setjmp.c b/src/setjmp/wasm32/setjmp.c
 new file mode 100644
-index 0000000..864313e
+index 0000000..f238d64
 --- /dev/null
 +++ b/src/setjmp/wasm32/setjmp.c
-@@ -0,0 +1,341 @@
+@@ -0,0 +1,402 @@
 +/*
 + * setjmp(), longjmp() and fork(), with binaryen's Asyncify, which the program
 + * must be put through (wasm-opt --asyncify): the program's stack is unwound
@@ -2625,18 +2911,21 @@ index 0000000..864313e
 +
 +/* Asyncify's: where the next frame goes, and the end. */
 +struct frames { char *cur, *end; };
-+static struct { struct frames f; char data[256 << 10]; } stack;
-+static enum { NONE, SETJMP, LONGJMP, FORK } want;
-+static struct __jmp_buf_tag *env;
-+static int value, rewinding;
-+static uintptr_t stack_pointer;
++/* Each thread has all of this for itself; the first one's room for frames is there from the start. */
++#define ROOM (256 << 10)
++static char room[ROOM];
++static _Thread_local struct { struct frames f; char *data; } stack;
++static _Thread_local enum { NONE, SETJMP, LONGJMP, FORK } want;
++static _Thread_local struct __jmp_buf_tag *env;
++static _Thread_local int value, rewinding;
++static _Thread_local uintptr_t stack_pointer;
 +
 +/*
 + * What setjmp() saved. Dead ones, of functions that returned, are freed by the next setjmp().
 + * The jmp_buf has only the number: a program may copy it away and back, as bash does.
 + */
-+struct saved { struct saved *next; int id; void *env; uintptr_t sp; int handlers; size_t len; char data[]; };
-+static struct saved *saves;
++struct saved { struct saved *next; int id, mapped; void *env; uintptr_t sp; int handlers; size_t len; char data[]; };
++static _Thread_local struct saved *saves;
 +
 +static inline uintptr_t get_sp(void)
 +{
@@ -2664,7 +2953,7 @@ index 0000000..864313e
 +		abort();
 +	}
 +	want = why;
-+	stack.f = (struct frames){ stack.data, stack.data + sizeof(stack.data) };
++	stack.f = (struct frames){ stack.data, stack.data + ROOM };
 +	start_unwind(&stack.f);
 +	return 0;
 +}
@@ -2708,8 +2997,35 @@ index 0000000..864313e
 +	}
 +	return leave(FORK);
 +}
++static _Thread_local int (*driven)(double);
++static inline uintptr_t get_tls(void)
++{
++	uintptr_t p;
++	__asm__(".globaltype __tls_base, i32\nglobal.get __tls_base\nlocal.set %0" : "=r"(p));
++	return p;
++}
++static inline void set_tls(uintptr_t p)
++{
++	__asm__ volatile(".globaltype __tls_base, i32\nlocal.get %0\nglobal.set __tls_base" :: "r"(p) : "memory");
++}
 +
-+static void save(void)
++/* malloc()'s lock may be off when a thread that is not the first gives them back at its end (done_with()). */
++static struct saved *get(size_t n)
++{
++	long p;
++
++	if (!__wasm_thread) return malloc(n);
++	p = __syscall(SYS_mmap2, 0, n, 3, 0x22, -1, 0);
++	return (unsigned long)p > -4096ul ? 0 : (void *)p;
++}
++static void put(struct saved *s)
++{
++	/* A forked child is the first thread, with what it saved as another. */
++	if (s->mapped) __syscall(SYS_munmap, s, sizeof(*s) + s->len);
++	else free(s);
++}
++
++__attribute__((noinline)) static void save(void)
 +{
 +	size_t len = stack.f.cur - stack.data;
 +	struct saved **p = &saves, *s;
@@ -2719,19 +3035,19 @@ index 0000000..864313e
 +	while ((s = *p))
 +		if (s->sp < stack_pointer || (s->env == env && s->sp == stack_pointer && s->len == len)) {
 +			*p = s->next;
-+			free(s);
++			put(s);
 +		} else {
 +			p = &s->next;
 +		}
-+	s = malloc(sizeof(*s) + len);
++	s = get(sizeof(*s) + len);
 +	if (!s)
 +		abort();
 +	env->__jb[0] = ++id;
-+	*s = (struct saved){ saves, id, env, stack_pointer, __wasm_handlers, len };
++	*s = (struct saved){ saves, id, __wasm_thread, env, stack_pointer, __wasm_handlers, len };
 +	memcpy(s->data, stack.data, len);
 +	saves = s;
 +}
-+static void load(void)
++__attribute__((noinline)) static void load(void)
 +{
 +	struct saved *s = saves;
 +
@@ -2751,20 +3067,20 @@ index 0000000..864313e
 + * `image` too, but that is the same there: nothing changes it once it is sent.
 + */
 +#define PAGE 4096
-+#define RUNS 63
++#define RUNS 60
 +#define WASI_EINTR 27 /* for a signal that is not taken yet: it stays */
-+static _Alignas(1024) struct { uint32_t size, n; uintptr_t sp; struct wasi_iovec run[RUNS]; } image;
++static _Alignas(1024) struct { uint32_t size, n; uintptr_t sp, tls; int (*f)(double); struct wasi_iovec run[RUNS]; } image;
 +static struct wasi_iovec iov;
 +static uint32_t done;
 +
 +/* Nothing for the child in this page: it is zero, or of the stack that is not in use. */
 +static int zero(uint32_t at)
 +{
-+	extern char __stack_low[];
++	extern char __stack_low[], __stack_high[];
 +	/* Address 0 is a page like others here. */
 +	const volatile uint64_t *p = (void *)at;
 +
-+	if (at >= (uintptr_t)__stack_low && at + PAGE <= stack_pointer)
++	if (at >= (uintptr_t)__stack_low && at + PAGE <= stack_pointer && stack_pointer <= (uintptr_t)__stack_high)
 +		return 1;
 +	for (int i = 0; i < PAGE / 8; i += 4)
 +		if (p[i] | p[i + 1] | p[i + 2] | p[i + 3])
@@ -2792,8 +3108,10 @@ index 0000000..864313e
 +	uint32_t at = 0, n = 0, sent = 0;
 +
 +	/* Before the scan: its page is not a zero one. */
-+	image.size = __builtin_wasm_memory_size(0) << 16;
++	image.size = __wasm_memory_end();
 +	image.sp = stack_pointer;
++	image.tls = get_tls();
++	image.f = driven;
 +	while (at < image.size) {
 +		uint32_t from;
 +
@@ -2858,7 +3176,7 @@ index 0000000..864313e
 +	return image.sp;
 +}
 +
-+static long parent(void)
++__attribute__((noinline)) static long parent(void)
 +{
 +	static char var[32];
 +	const char *envp[] = { var, 0 };
@@ -2895,25 +3213,39 @@ index 0000000..864313e
 +	return strncmp(buf, "WASI_FORK=", 10) ? -1 : atoi(buf + 10);
 +}
 +
-+void __wasm_drive(int (*run)(double))
++/* The thread ends, or main() returned. */
++__attribute__((noinline)) static void done_with(void)
 +{
-+	int fd = forked();
++	if (!__wasm_thread) return;
++	for (struct saved *s; (s = saves); put(s)) saves = s->next;
++	__syscall(SYS_munmap, stack.data, ROOM);
++}
++
++/*
++ * Not in __wasm_drive(): the compiler could look up this thread's variables
++ * there before a child has them. It must have nothing on the stack, nor have
++ * a function inlined that does: in a child the program's stack goes on where
++ * this one's would be.
++ */
++__attribute__((noinline)) static void __wasm_loop(int (*run)(double), int fd)
++{
 +
 +	if (fd >= 0) {
-+		__syscall(SYS_close, 3); /* WASI's "/": what this inherited as 3 comes back */
-+		stack_pointer = take_memory(fd);
-+		set_sp(stack_pointer);
 +		__syscall(SYS_close, fd);
 +		__wasm_after_fork();
 +		value = 0;
 +		goto resume;
 +	}
++	driven = run;
++	stack.data = __wasm_thread ? (char *)__syscall(SYS_mmap2, 0, ROOM, 3, 0x22, -1, 0) : room;
++	if ((unsigned long)stack.data > -4096ul) abort();
 +	for (;;) {
-+		if (!__wasm_catch(run)) {
-+			if (want == NONE)
-+				return;
-+			stop_unwind();
++		int thrown = __wasm_catch(run);
++		if (want == NONE) {
++			done_with();
++			return;
 +		}
++		if (!thrown) stop_unwind();
 +		stack_pointer = get_sp();
 +		switch (want) {
 +		case SETJMP:
@@ -2932,6 +3264,21 @@ index 0000000..864313e
 +		rewinding = 1;
 +		start_rewind(&stack.f);
 +	}
++}
++
++void __wasm_drive(int (*run)(double))
++{
++	int fd = forked();
++
++	if (fd >= 0) {
++		__syscall(SYS_close, 3); /* WASI's "/": what this inherited as 3 comes back */
++		uintptr_t sp = take_memory(fd);
++		set_sp(sp);
++		/* Of the thread that called fork(). */
++		set_tls(image.tls);
++		run = image.f;
++	}
++	__wasm_loop(run, fd);
 +}
 diff --git a/src/setjmp/wasm32/unwind.c b/src/setjmp/wasm32/unwind.c
 new file mode 100644
@@ -3024,47 +3371,363 @@ index 0000000..c06afb4
 @@ -0,0 +1,2 @@
 +#include <string.h>
 +void *memset(void *d, int c, size_t n) { return __builtin_memset(d, c, n); }
+diff --git a/src/thread/wasm32/__unmapself.c b/src/thread/wasm32/__unmapself.c
+new file mode 100644
+index 0000000..400471d
+--- /dev/null
++++ b/src/thread/wasm32/__unmapself.c
+@@ -0,0 +1,9 @@
++#include "pthread_impl.h"
++#include "../../internal/wasm32/wasm.h"
++
++/* A detached thread's end: its stack goes back once it runs on another (clone.c). */
++void __unmapself(void *base, size_t size)
++{
++	__wasm_last(base, size);
++	__wasm_thread_exit();
++}
+diff --git a/src/thread/wasm32/clone.c b/src/thread/wasm32/clone.c
+new file mode 100644
+index 0000000..2479396
+--- /dev/null
++++ b/src/thread/wasm32/clone.c
+@@ -0,0 +1,160 @@
++/*
++ * A thread: another instance of the program on the same memory, in a worker
++ * of the host's. It begins at wasi_thread_start() with nothing of its own but
++ * its globals: the stack pointer and where its thread-local storage is.
++ */
++#define _GNU_SOURCE
++#include <errno.h>
++#include <sched.h>
++#include <stdarg.h>
++#include "pthread_impl.h"
++#include "../../internal/wasm32/wasm.h"
++
++struct start {
++	int (*f)(void *);
++	void *arg;
++	pthread_t td;
++	volatile int tid;
++	struct change *ids;
++	int ids_seen;
++	void (*no_result)(void *);
++	void *no_result_arg;
++};
++/* The begin of pthread_create()'s struct start_args. */
++struct start_args {
++	void *(*start_func)(void *);
++	void *start_arg;
++};
++
++/*
++ * Programs give pthread_create() functions that return nothing, by a cast. That
++ * works on other machines, but here a call by another type than the function's
++ * ends the program.
++ */
++__attribute__((__noinline__, __target__("gc,reference-types"))) static int returns_nothing(void (*f)(void *))
++{
++	return __builtin_wasm_test_function_pointer_signature(f);
++}
++static void *call_no_result(void *p)
++{
++	struct start *s = p;
++
++	s->no_result(s->no_result_arg);
++	return 0;
++}
++static _Thread_local struct start mine;
++static _Thread_local volatile int *clear;
++hidden _Thread_local int __wasm_thread;
++
++/*
++ * All the memory there can be, before there is a second thread. V8 (seen with
++ * 14.x) checks memory.copy and memory.fill against a size that a thread may not
++ * have heard of yet when another one has just made the memory larger, and ends
++ * the program. So it does not grow while there are threads. What nobody has
++ * written takes no memory. One page less than 4 GiB: the size fits in 32 bits.
++ */
++static void all_memory(void)
++{
++	/* A child of fork() starts with what is in use, and does this again. */
++	for (size_t n = 0xffff - __builtin_wasm_memory_size(0); n && __builtin_wasm_memory_grow(0, n) == (size_t)-1; n /= 2);
++}
++
++int __clone(int (*f)(void *), void *stack, int flags, void *arg, ...)
++{
++	struct start *s = (void *)(((uintptr_t)stack - sizeof(*s)) & -16);
++	int32_t tid;
++	va_list ap;
++	int *ptid, e;
++	struct start_args *args;
++
++	if (!(flags & CLONE_THREAD)) return -ENOSYS;
++	va_start(ap, arg);
++	ptid = va_arg(ap, int *);
++	*s = (struct start){ f, arg, va_arg(ap, void *) };
++	args = arg;
++	s->no_result = (void (*)(void *))(void *)args->start_func;
++	if (returns_nothing(s->no_result)) {
++		s->no_result_arg = args->start_arg;
++		args->start_func = call_no_result;
++		args->start_arg = s;
++	}
++	all_memory();
++	__wasm_threaded = 1;
++	va_end(ap); /* the last is __thread_list_lock */
++	/* It has this one's ids: all changes so far must be in them. */
++	if (__wasm_ids_seen != __wasm_ids_made) __wasm_ids_follow();
++	s->ids = __wasm_ids_get(&s->ids_seen);
++	e = pp_thread((uint32_t)s, &tid);
++	if (e) return -__wasm_errno(e);
++	*ptid = tid;
++	/* It waits for this, and may be gone right after. */
++	a_store(&s->tid, tid);
++	__builtin_wasm_memory_atomic_notify((int *)&s->tid, 1);
++	return tid;
++}
++
++static int run(double unused)
++{
++	mine.f(mine.arg);
++	__wasm_thread_exit();
++	return 0;
++}
++extern void __wasm_init_tls(void *);
++__attribute__((__noinline__)) static void begin(struct start *s)
++{
++	pthread_t td = s->td;
++
++	__wasm_init_tls(td->dtv);
++	__set_thread_area(td);
++	while (!s->tid) __builtin_wasm_memory_atomic_wait32((int *)&s->tid, 0, -1);
++	mine = *s;
++	__wasm_thread = 1;
++	__wasm_ids_set(s->ids, s->ids_seen);
++	clear = &__thread_list_lock;
++	if (__wasm_drive) __wasm_drive(run);
++	else __wasm_catch(run);
++}
++
++/*
++ * The end: whoever joins this thread takes its stack once `clear` is 0, and a
++ * detached one gives it back itself. So this runs on another, which is the one
++ * thread's that holds __thread_list_lock.
++ */
++static struct { void *base; size_t size; } last;
++static char end_stack[1024] __attribute__((__aligned__(16)));
++
++void __wasm_last(void *base, size_t size)
++{
++	last.base = base;
++	last.size = size;
++}
++void __wasm_clear_tid(int *p)
++{
++	clear = p;
++}
++_Noreturn void __wasm_thread_exit(void)
++{
++	__wasm_throw();
++}
++__attribute__((__noinline__)) static void end(void)
++{
++	if (!last.size) return;
++	__wasm_unmap((size_t)last.base, last.size);
++	last.size = 0;
++}
++
++#define set_sp(p) __asm__ volatile("local.get %0\nglobal.set __stack_pointer" :: "r"(p))
++__attribute__((__export_name__("wasi_thread_start"))) void __wasm_thread_start(int unused, struct start *s)
++{
++	volatile int *c;
++
++	set_sp(s);
++	begin(s);
++	c = clear;
++	if (c == &__thread_list_lock) {
++		set_sp(end_stack + sizeof(end_stack));
++		end();
++	}
++	a_store(c, 0);
++	__builtin_wasm_memory_atomic_notify((int *)c, 1);
++}
 diff --git a/src/thread/wasm32/pthread_cancel.c b/src/thread/wasm32/pthread_cancel.c
 new file mode 100644
-index 0000000..b33ec78
+index 0000000..464b1d3
 --- /dev/null
 +++ b/src/thread/wasm32/pthread_cancel.c
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,55 @@
 +#define _GNU_SOURCE
 +#include "pthread_impl.h"
++#include "syscall.h"
++#include "lock.h"
++#include "../../internal/wasm32/wasm.h"
 +
-+/* There are no other threads, pthread_create() fails: what is left is a thread that cancels itself. */
-+int pthread_cancel(pthread_t t)
++/*
++ * The thread looks for itself, before and after a call that is a cancellation
++ * point, and while it waits for another thread (futex() in
++ * src/internal/wasm32/syscall.c). A call that waits is ended for that.
++ */
++hidden long __cancel(void)
 +{
-+	if (t != __pthread_self()) return ESRCH;
-+	if (t->canceldisable == PTHREAD_CANCEL_ENABLE && t->cancelasync) pthread_exit(PTHREAD_CANCELED);
-+	a_store(&t->cancel, 1);
-+	return 0;
++	pthread_t self = __pthread_self();
++	if (self->canceldisable == PTHREAD_CANCEL_ENABLE || self->cancelasync)
++		pthread_exit(PTHREAD_CANCELED);
++	self->canceldisable = PTHREAD_CANCEL_DISABLE;
++	return -ECANCELED;
++}
++
++long __syscall_cp_c(syscall_arg_t nr,
++                    syscall_arg_t u, syscall_arg_t v, syscall_arg_t w,
++                    syscall_arg_t x, syscall_arg_t y, syscall_arg_t z)
++{
++	pthread_t self = __pthread_self();
++	int st = self->canceldisable;
++	long r;
++
++	if (st && (st == PTHREAD_CANCEL_DISABLE || nr == SYS_close))
++		return __syscall(nr, u, v, w, x, y, z);
++	if (self->cancel) return __cancel();
++	r = __syscall(nr, u, v, w, x, y, z);
++	if (r == -EINTR && nr != SYS_close && self->cancel && self->canceldisable != PTHREAD_CANCEL_DISABLE)
++		r = __cancel();
++	return r;
 +}
 +
 +void __testcancel(void)
 +{
 +	pthread_t self = __pthread_self();
-+	if (self->cancel && !self->canceldisable) pthread_exit(PTHREAD_CANCELED);
++	if (self->cancel && !self->canceldisable) __cancel();
++}
++
++int pthread_cancel(pthread_t t)
++{
++	a_store(&t->cancel, 1);
++	if (t == __pthread_self() && t->canceldisable == PTHREAD_CANCEL_ENABLE && t->cancelasync)
++		pthread_exit(PTHREAD_CANCELED);
++	if (t != __pthread_self()) {
++		LOCK(t->killlock);
++		if (t->tid) __wasm_wake(t->tid == 1 ? __syscall(SYS_getpid) : t->tid);
++		UNLOCK(t->killlock);
++	}
++	return 0;
 +}
 diff --git a/src/thread/wasm32/pthread_getattr_np.c b/src/thread/wasm32/pthread_getattr_np.c
 new file mode 100644
-index 0000000..6a3f301
+index 0000000..326a9bf
 --- /dev/null
 +++ b/src/thread/wasm32/pthread_getattr_np.c
 @@ -0,0 +1,15 @@
 +#define _GNU_SOURCE
 +#include "pthread_impl.h"
 +
-+/* The linker's. python puts off freeing objects when the stack it is told of here is nearly full. */
++/* The linker's, of the first thread. python puts off freeing objects when the stack it is told of here is nearly full. */
 +extern char __stack_low[], __stack_high[];
 +
-+/* There is the one thread only. */
 +int pthread_getattr_np(pthread_t t, pthread_attr_t *a)
 +{
 +	*a = (pthread_attr_t){0};
 +	a->_a_detach = t->detach_state>=DT_DETACHED;
-+	a->_a_stackaddr = (uintptr_t)__stack_high;
-+	a->_a_stacksize = __stack_high - __stack_low;
++	a->_a_guardsize = t->guard_size;
++	a->_a_stackaddr = t->stack ? (uintptr_t)t->stack : (uintptr_t)__stack_high;
++	a->_a_stacksize = t->stack ? t->stack_size : __stack_high - __stack_low;
 +	return 0;
++}
+diff --git a/src/unistd/wasm32/setxid.c b/src/unistd/wasm32/setxid.c
+new file mode 100644
+index 0000000..1378b96
+--- /dev/null
++++ b/src/unistd/wasm32/setxid.c
+@@ -0,0 +1,91 @@
++/*
++ * The ids of a program are those of all its threads, but the kernel has them
++ * for each thread. No signal gets a thread here to change its own. So a change
++ * is noted, and every thread makes it before its next system call: until then
++ * it cannot do anything that asks for them.
++ */
++#include <signal.h>
++#include <string.h>
++#include <unistd.h>
++#include "pthread_impl.h"
++#include "syscall.h"
++#include "lock.h"
++#include "../../internal/wasm32/wasm.h"
++
++#define malloc __libc_malloc
++
++struct change {
++	struct change *next;
++	int nr, id[3];
++	gid_t groups[];
++};
++static struct change first;
++static struct change *newest = &first;
++hidden volatile int __wasm_ids_lock[1];
++hidden volatile int __wasm_ids_made;
++hidden _Thread_local int __wasm_ids_seen;
++static _Thread_local struct change *seen;
++
++static long make(struct change *c)
++{
++	return __syscall(c->nr, c->id[0], c->nr == SYS_setgroups ? (int)c->groups : c->id[1], c->id[2]);
++}
++
++void __wasm_ids_follow(void)
++{
++	static _Thread_local int busy;
++
++	/* make() is a system call too, and must not begin with the change after it. */
++	if (busy) return;
++	busy = 1;
++	for (; __wasm_ids_seen != __wasm_ids_made; __wasm_ids_seen++) {
++		seen = (seen ? seen : &first)->next;
++		/* As in the generic __setxid(): a program with some of its threads changed is not safe. */
++		if (make(seen)) __syscall(SYS_kill, __syscall(SYS_getpid), SIGKILL);
++	}
++	busy = 0;
++}
++
++/* A new thread has the ids of the one that made it. */
++struct change *__wasm_ids_get(int *n)
++{
++	*n = __wasm_ids_seen;
++	return seen ? seen : &first;
++}
++void __wasm_ids_set(struct change *c, int n)
++{
++	seen = c;
++	__wasm_ids_seen = n;
++}
++
++/* shortcut: a change is never freed, about 40 bytes each. Count the threads that still need it if a program with threads makes millions. */
++long __wasm_ids(int nr, int a, int b, int d, const gid_t *groups)
++{
++	size_t n = groups && a > 0 ? a * sizeof(gid_t) : 0;
++	struct change *c;
++	long r;
++
++	if (!__wasm_threaded) return __syscall(nr, a, groups ? (int)groups : b, d);
++	if (a > 65536 && groups) return -EINVAL;
++	c = malloc(sizeof(*c) + n);
++	if (!c) return -EAGAIN;
++	*c = (struct change){ .nr = nr, .id = { a, b, d } };
++	if (n) memcpy(c->groups, groups, n);
++	LOCK(__wasm_ids_lock);
++	__wasm_ids_follow();
++	r = make(c);
++	if (!r) {
++		newest->next = c;
++		newest = seen = c;
++		__wasm_ids_seen++;
++		a_inc(&__wasm_ids_made);
++	}
++	UNLOCK(__wasm_ids_lock);
++	if (r) __libc_free(c);
++	return r;
++}
++
++int __setxid(int nr, int id, int eid, int sid)
++{
++	return __syscall_ret(__wasm_ids(nr, id, eid, sid, 0));
 +}

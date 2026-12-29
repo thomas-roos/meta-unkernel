@@ -55,7 +55,7 @@ fi
 # __builtin_return_address(): nor can a program ask for it.
 [ -z "$cxx" ] || cxx="$cxx -stdlib++-isystem $sysroot/usr/include/c++/v1"
 # -Wno-error=: size_t is an unsigned long here, not an unsigned int as on other architectures of 32 bits.
-cmd=("$native/$clang" --target=wasm32-unknown-unknown --sysroot="$sysroot" -mbulk-memory -Qunused-arguments
+cmd=("$native/$clang" --target=wasm32-unknown-unknown --sysroot="$sysroot" -mbulk-memory -matomics -Qunused-arguments
 	-Wno-error=incompatible-pointer-types
 	-D__linux__ -D__unix__ -D__linux -D__unix -D__gnu_linux__ -D__builtin_return_address\(n\)=\(\(void*\)0\) $gnu $cxx $symver
 	-idirafter "$sysroot/usr/include")
@@ -141,10 +141,12 @@ cxxlibs=
 [ -z "$cxx" ] || [ ! -e "$lib/libc++abi.a" ] || cxxlibs="-lc++ -lc++abi -lunwind"
 # -Bdynamic: finds libNAME.so, which is a static library here.
 # --allow-multiple-definition: a program may define what a shared library has too, and wins.
+# --shared-memory: of the program's threads, each an instance of it. It has to be the host's then, with a most.
 # --table-base: the address of a function must not be 1 or 2, which are SIG_IGN and SIG_HOLD.
 link() {
 	"${cmd[@]}" -Wl,-Bdynamic "$@" "${args[@]}" -g -nostdlib --no-wasm-opt --ld-path="$native/wasm-ld" \
-		-L"$lib" $cxxlibs -lc $builtins -Wl,--entry,_start -Wl,-z,stack-size=1048576,--table-base=16,--allow-multiple-definition
+		-L"$lib" $cxxlibs -lc $builtins -Wl,--entry,_start -Wl,-z,stack-size=1048576,--table-base=16,--allow-multiple-definition \
+		-Wl,--shared-memory,--import-memory,--max-memory=4294967296
 }
 t=$(mktemp -d) || exit 1
 trap 'rm -rf "$t"' EXIT
@@ -169,12 +171,13 @@ cat "$t/err" >&2
 case ${out##*/} in conftest* | a.out | cmTC_* | sanitycheck*) exit 0 ;; esac
 [ "$(head -c 4 "$out" 2>/dev/null | od -An -tx1 | tr -d ' ')" = 0061736d ] || exit 0
 
-features="--enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int
+features="--enable-threads --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int
 	--enable-multivalue --enable-reference-types --enable-exception-handling"
 set -e
 "$native/wasm-opt" -q "$out" $features --strip-dwarf -g -o "$t/in"
 "$native/wasm-opt" -q "$t/in" $features -S -o "$t/wat"
-python3 "$bin/wasm-asyncify-list.py" < "$t/wat" > "$t/list"
+# A recipe's LD_LIBRARY_PATH may name another libpython than the host's python3 needs.
+env -u LD_LIBRARY_PATH python3 "$bin/wasm-asyncify-list.py" < "$t/wat" > "$t/list"
 # Without one of them it needs no pass, and an empty list would mean all functions.
 # One that has fork() linked in, but never calls it, still has to lose Asyncify's imports.
 [ -s "$t/list" ] || ! grep -q '(import "asyncify"' "$t/wat" || echo none > "$t/list"

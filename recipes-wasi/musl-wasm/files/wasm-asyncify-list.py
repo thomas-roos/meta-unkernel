@@ -19,7 +19,7 @@ import sys
 # The C library's that call through pointers of common types, and the bottom of the stack. Whole names:
 # a program has its own, as less's getchr(), and one that is left out here wrongly breaks its stack.
 NEVER = re.compile(
-    r"__wasm_drive|__wasm_catch|deliver|"
+    r"__wasm_drive|__wasm_loop|__wasm_catch|deliver|"
     r"tre_.*|reg(comp|exec|error|free)|v?(s|sn|d|f)?printf|v?[fs]?wprintf|printf_core|wprintf_core|"
     r"__stdio_.*|__fwritex|__overflow|__uflow|__toread|__towrite|"
     r"fopen(cookie)?|fdopen|fclose|(__)?fseeko?(_unlocked)?|"
