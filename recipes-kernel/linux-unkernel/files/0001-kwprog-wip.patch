@@ -37,7 +37,7 @@ index 45d2a0c..ddb0536 100755
  dev() {
  	g=$1 m=$2
 diff --git a/guest/src/kwwasi.c b/guest/src/kwwasi.c
-index 38f5c18..ba4051f 100644
+index 38f5c18..7f82221 100644
 --- a/guest/src/kwwasi.c
 +++ b/guest/src/kwwasi.c
 @@ -12,7 +12,8 @@
@@ -109,7 +109,25 @@ index 38f5c18..ba4051f 100644
  	R_READ = 16,      /* u32 fd, u32 len -> bytes */
  	R_PREAD = 17,     /* u32 fd, u32 len, u64 off -> bytes */
  	R_WRITE = 18,     /* u32 fd, bytes -> u32 n */
-@@ -432,6 +441,8 @@ static _Atomic int threaded, sig_on;
+@@ -388,6 +397,7 @@ enum {
+ 	R_SIGACTION = 47, /* u32 signal, u32 0 default, 1 ignore, 2 catch */
+ 	R_SIGTAKE = 48,   /* u64 mask -> u64 the caught signals in it that were not taken (bit n-1: signal n), u64 those left */
+ 	R_SIGFD = 49,     /* -> u32 fd, readable while a caught signal is not taken */
++	R_THREAD = 51,    /* u32 arg -> u32 tid: a thread of the program, which begins at wasi_thread_start(0, arg); only while the kernel serves it */
+ 	R_HAS_SYSCALL = 50, /* u32 nr, u32 cmd (an ioctl's or fcntl's) -> nothing, or ENOSYS: R_SYSCALL does not do it */
+ };
+ 
+@@ -426,12 +436,18 @@ static int poll_fd(int fd)
+ 
+ /* The program imports the process module or the Linux module (OP_EXTEND). */
+ static int extended;
++/* The program that the kernel serves for this process, 0: none. */
++static uint32_t direct_id;
++struct buf;
++static int do_thread(uint32_t arg, struct buf *out);
+ /* It started a wasm thread, or catches a signal: its connection's idle wait watches sig_ev too (idle()). */
+ static _Atomic int threaded, sig_on;
+ /* The signals the program catches, and those that came and that it has not taken (R_SIGTAKE); bit n-1 is signal n. */
  static _Atomic uint64_t sig_caught, sig_pending;
  /* Those of sig_pending that have ended no call yet: the next that would wait is EINTR (wait_fds()). */
  static _Atomic uint64_t sig_new;
@@ -118,17 +136,48 @@ index 38f5c18..ba4051f 100644
  /* An eventfd that on_signal() writes: a poll() that includes it misses no signal. */
  static int sig_ev = -1;
  /* The eventfd behind R_SIGFD's descriptors, once there is one: readable while sig_pending is not 0. */
-@@ -636,6 +647,9 @@ static __thread int host_spoke;
+@@ -636,6 +652,40 @@ static __thread int host_spoke;
  
  static void send_all(const void *p, size_t n);
  
 +/* struct kwprog_args' `signals`, with `interrupt` after it, while the kernel serves the program (direct()). */
 +static _Atomic uint32_t *told;
++/* This task's `interrupt`: each of the program's threads has one. */
++static __thread _Atomic uint32_t *interrupt;
++/*
++ * The program's libc sends this one to a thread (tkill()) whose call is to end
++ * with EINTR, as the thread has a signal or is cancelled. musl keeps it for
++ * itself, here and in the program, so its sigaction() refuses it and
++ * pthread_sigmask() never blocks it.
++ */
++#define SIGWAKE 33
++/* musl's timers with a thread each (SIGEV_THREAD): the signal is the thread's, which takes it with R_SIGTAKE. */
++#define SIGTIMER 32
++static __thread volatile sig_atomic_t ticked;
++static void on_wake(int sig)
++{
++	if (sig == SIGTIMER)
++		ticked = 1;
++	if (interrupt)
++		*interrupt = 1;
++}
++static int catch_wake(int sig)
++{
++	/* The kernel's struct: handler, flags, restorer, mask. */
++	const struct {
++		void (*handler)(int);
++		unsigned long flags;
++		void *restorer;
++		uint64_t mask;
++	} sa = { .handler = on_wake };
++
++	return syscall(SYS_rt_sigaction, sig, &sa, NULL, sizeof(sa.mask));
++}
 +
  /* A signal the program catches, or a child's end (extend()): note it, and wake whichever poll() waits. */
  static void on_signal(int sig)
  {
-@@ -645,6 +659,11 @@ static void on_signal(int sig)
+@@ -645,6 +695,11 @@ static void on_signal(int sig)
  	if (sig_caught & bit) {
  		sig_pending |= bit;
  		sig_new |= bit;
@@ -140,7 +189,7 @@ index 38f5c18..ba4051f 100644
  		if (sig_fd >= 0)
  			(void)!write(sig_fd, &one, sizeof(one));
  	}
-@@ -676,6 +695,7 @@ static void announce(void)
+@@ -676,6 +731,7 @@ static void announce(void)
  	uint64_t n;
  
  	(void)!read(sig_ev, &n, sizeof(n));
@@ -148,7 +197,7 @@ index 38f5c18..ba4051f 100644
  	if (sig_pending)
  		send_all((uint32_t[2]){ EV_SIGNAL, 0 }, HDR);
  }
-@@ -1176,6 +1196,8 @@ static int resolve(int dirfd, const char *path, int creating)
+@@ -1176,6 +1232,8 @@ static int resolve(int dirfd, const char *path, int creating)
  }
  
  static int spawn_thread(uint32_t arg, int *tid);
@@ -157,7 +206,7 @@ index 38f5c18..ba4051f 100644
  static int high(int fd, int at);
  
  /*
-@@ -1246,17 +1268,43 @@ static const struct syscall_rule {
+@@ -1246,17 +1304,43 @@ static const struct syscall_rule {
  	{ SYS_getrusage, 2, 0, ANY, { I, OUT(144) } },
  	{ SYS_prlimit64, 4, 0, ANY, { I, I, NUL, OUT(16) } }, /* reads only: this process needs its own limits */
  	{ SYS_times, 1, 0, ANY, { OUT(32) } },
@@ -201,7 +250,7 @@ index 38f5c18..ba4051f 100644
  	{ SYS_sched_getaffinity, 3, 1, ANY, { I, I, OUTN(1, 1) } },
  	/* Descriptors. */
  	{ SYS_close, 1, 0, ANY, { F } },
-@@ -1298,11 +1346,36 @@ static const struct syscall_rule {
+@@ -1298,11 +1382,36 @@ static const struct syscall_rule {
  	{ SYS_ioctl, 3, 0, TIOCGPGRP, { F, I, OUT(4) } },
  	{ SYS_ioctl, 3, 0, TIOCSPGRP, { F, I, IN(4) } },
  	{ SYS_ioctl, 3, 0, TIOCSCTTY, { F, I, I } },
@@ -238,7 +287,7 @@ index 38f5c18..ba4051f 100644
  	/* Files, where WASI has no call or says less (st_mode, modes, a FIFO, the cwd). */
  	{ SYS_openat, 4, 0, ANY, { F, S, I, I } },
  	{ SYS_fstat, 2, 0, ANY, { F, OUT(128) } },
-@@ -1317,6 +1390,22 @@ static const struct syscall_rule {
+@@ -1317,6 +1426,22 @@ static const struct syscall_rule {
  	{ SYS_fchown, 3, 0, ANY, { F, I, I } },
  	{ SYS_fchownat, 5, 0, ANY, { F, S, I, I, I } },
  	{ SYS_mknodat, 4, 0, ANY, { F, S, I, I } },
@@ -261,7 +310,7 @@ index 38f5c18..ba4051f 100644
  	{ SYS_inotify_init1, 1, 0, ANY, { I } },
  	{ SYS_inotify_add_watch, 3, 0, ANY, { F, S, I } },
  	{ SYS_inotify_rm_watch, 2, 0, ANY, { F, I } },
-@@ -1466,6 +1555,37 @@ static long do_connect(int fd, const void *addr, socklen_t n)
+@@ -1466,6 +1591,37 @@ static long do_connect(int fd, const void *addr, socklen_t n)
  	return -err;
  }
  
@@ -299,7 +348,7 @@ index 38f5c18..ba4051f 100644
  /*
   * wait4() that waits in wait_fds(): a child's end writes sig_ev (SIGCHLD),
   * which the program's own thread watches; others look again every 20 ms.
-@@ -1788,6 +1908,32 @@ static int do_syscall(struct req *r, struct buf *out)
+@@ -1788,6 +1944,32 @@ static int do_syscall(struct req *r, struct buf *out)
  		free(pf);
  		break;
  	}
@@ -332,7 +381,7 @@ index 38f5c18..ba4051f 100644
  	case SYS_epoll_pwait:
  		ret = do_epoll_pwait(fd, p[1], (int)v[2], (int)v[3]);
  		break;
-@@ -1865,6 +2011,13 @@ static int do_syscall(struct req *r, struct buf *out)
+@@ -1865,6 +2047,13 @@ static int do_syscall(struct req *r, struct buf *out)
  	default:
  		ret = raw(syscall(nr, v[0], v[1], v[2], v[3], v[4], v[5]));
  	}
@@ -346,9 +395,12 @@ index 38f5c18..ba4051f 100644
  	if (nr == SYS_close || nr == SYS_dup3)
  		forget_kind((int)v[nr == SYS_dup3]);
  	if (ret < 0)
-@@ -2062,7 +2215,9 @@ static int do_sigaction(uint32_t sig, uint32_t how)
+@@ -2061,8 +2250,12 @@ static int do_sigaction(uint32_t sig, uint32_t how)
+ 	/* A fault here is kwwasi's, not the program's, and returning from its handler would repeat it. */
  	if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP || sig == SIGSYS)
  		return EINVAL;
++	if (sig == SIGTIMER)
++		return how == 2 && !catch_wake(sig) ? 0 : EINVAL;
  	bit = 1ull << (sig - 1);
 -	if (sig == SIGCHLD) {
 +	if (told)
@@ -357,7 +409,7 @@ index 38f5c18..ba4051f 100644
  		/* Its handler stays (wait4() needs it), so ignoring it, with children reaped by the kernel, cannot be had. */
  		if (how == 1)
  			return EINVAL;
-@@ -2073,7 +2228,7 @@ static int do_sigaction(uint32_t sig, uint32_t how)
+@@ -2073,7 +2266,7 @@ static int do_sigaction(uint32_t sig, uint32_t how)
  		sig_caught |= bit;
  		sig_on = 1;
  	}
@@ -366,9 +418,17 @@ index 38f5c18..ba4051f 100644
  		sig_caught &= ~bit;
  		return errno;
  	}
-@@ -2093,12 +2248,18 @@ static uint64_t do_sigtake(uint64_t mask, uint64_t *left)
+@@ -2092,13 +2285,26 @@ static uint64_t do_sigtake(uint64_t mask, uint64_t *left)
+ {
  	uint64_t old;
  
++	if (mask == 1ull << (SIGTIMER - 1)) {
++		old = ticked;
++		ticked = 0;
++		*left = 0;
++		return old ? mask : 0;
++	}
++
  	pthread_mutex_lock(&sig_lock);
 +	if (told) {
 +		told[0] = 0;
@@ -385,7 +445,7 @@ index 38f5c18..ba4051f 100644
  	return old & mask;
  }
  
-@@ -2138,12 +2299,24 @@ static void extend(void)
+@@ -2138,12 +2344,24 @@ static void extend(void)
  
  	sig_ev = high(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), 540);
  	own[sig_ev] = 1;
@@ -411,7 +471,20 @@ index 38f5c18..ba4051f 100644
  	/* It may have been started with SIGCHLD blocked, and do_wait4() waits for the handler. */
  	sigemptyset(&chld);
  	sigaddset(&chld, SIGCHLD);
-@@ -2590,17 +2763,6 @@ static int mod_fd = -1;
+@@ -2538,6 +2756,12 @@ static int serve(uint32_t op, struct req *r, struct buf *out)
+ 		e = r->bad ? EINVAL : do_sigaction(sig, how);
+ 		break;
+ 	}
++	case R_THREAD: {
++		uint32_t arg = ru32(r);
++
++		e = r->bad ? EINVAL : do_thread(arg, out);
++		break;
++	}
+ 	case R_SIGTAKE: {
+ 		uint64_t mask = ru64(r), left;
+ 
+@@ -2590,17 +2814,6 @@ static int mod_fd = -1;
  /* How many listeners tcp_listen() made, at descriptors 4, 5, ... */
  static int listeners;
  
@@ -429,7 +502,7 @@ index 38f5c18..ba4051f 100644
  /* The kernel's include/uapi/linux/kwprog.h. */
  struct kwprog_load {
  	int32_t fd;
-@@ -2609,13 +2771,18 @@ struct kwprog_load {
+@@ -2609,13 +2822,18 @@ struct kwprog_load {
  	uint32_t window_len, id;
  };
  struct kwprog_args {
@@ -444,17 +517,17 @@ index 38f5c18..ba4051f 100644
 -	uint32_t id, flags, reserved[6];
 +	uint32_t id, flags;
 +	int64_t result;
-+	uint32_t reserved[4];
++	uint32_t thread_of, thread_arg, reserved[2];
  };
-+enum { KWPROG_RUN_UPCALLS = 1, KWPROG_RUN_RESUME = 2 };
++enum { KWPROG_RUN_UPCALLS = 1, KWPROG_RUN_RESUME = 2, KWPROG_RUN_START = 4 };
  #define KWPROG_IOC_LOAD _IOWR(0xBC, 0x00, struct kwprog_load)
  #define KWPROG_IOC_RUN _IOWR(0xBC, 0x01, struct kwprog_run)
  /* The kernel's default window, which the strings may take a quarter of. */
-@@ -2628,6 +2795,31 @@ struct kwprog_run {
+@@ -2628,6 +2846,123 @@ struct kwprog_run {
   * worker is gone, or the host lost it otherwise. ENOENT: restored before the
   * program did anything, so once more.
   */
-+static long upcall(uint8_t *frame, size_t room)
++static long upcall1(uint8_t *frame, size_t room)
 +{
 +	static struct buf out;
 +	uint32_t h[2];
@@ -479,10 +552,102 @@ index 38f5c18..ba4051f 100644
 +	return out.len - HDR;
 +}
 +
++/* shortcut: one at a time, also a wait for a child; per thread once threads wait for children. */
++static long upcall(uint8_t *frame, size_t room)
++{
++	static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
++	long n;
++
++	pthread_mutex_lock(&one);
++	n = upcall1(frame, room);
++	pthread_mutex_unlock(&one);
++	return n;
++}
++
++/* The task of a program's thread: it does that one's system calls, and ends with it. */
++struct carrier {
++	uint32_t arg;
++	int err, tid;
++	sem_t ready;
++};
++static void *carry(void *p)
++{
++	struct carrier *c = p;
++	struct kwprog_load load = { .fd = mod_fd };
++	struct kwprog_run run = { .flags = KWPROG_RUN_UPCALLS, .thread_of = direct_id, .thread_arg = c->arg };
++	struct kwprog_args *a;
++	int dev = open("/dev/kwprog", O_RDWR | O_CLOEXEC), e;
++
++	if (dev < 0 || (dev = high(dev, 540)) < 0 || ioctl(dev, KWPROG_IOC_LOAD, &load)) {
++		c->err = errno;
++		sem_post(&c->ready);
++		return NULL;
++	}
++	own[dev] = 1;
++	a = (struct kwprog_args *)(uintptr_t)load.window;
++	run.id = load.id;
++	run.flags |= KWPROG_RUN_START;
++	while ((e = ioctl(dev, KWPROG_IOC_RUN, &run)) < 0 && errno == EINTR)
++		;
++	if (e) {
++		c->err = errno;
++		munmap(a, load.window_len);
++		own[dev] = 0;
++		close(dev);
++		sem_post(&c->ready);
++		return NULL;
++	}
++	run.flags &= ~KWPROG_RUN_START;
++	interrupt = &a->interrupt;
++	c->tid = gettid();
++	sem_post(&c->ready); /* c is gone from here on */
++	/* EINTR: SIGWAKE came before the thread began, and RUN starts over. */
++	while ((e = ioctl(dev, KWPROG_IOC_RUN, &run)) == 1 || (e < 0 && errno == EINTR)) {
++		if (e < 0)
++			continue;
++		run.result = upcall((uint8_t *)a + a->request, load.window_len - a->request);
++		run.flags |= KWPROG_RUN_RESUME;
++	}
++	if (e)
++		die("a thread's program");
++	interrupt = NULL;
++	munmap(a, load.window_len);
++	own[dev] = 0;
++	close(dev);
++	return NULL;
++}
++static int do_thread(uint32_t arg, struct buf *out)
++{
++	struct carrier c = { .arg = arg };
++	sigset_t all, old;
++	pthread_attr_t at;
++	pthread_t t;
++	int e;
++
++	if (!direct_id)
++		return ENOSYS;
++	catch_wake(SIGWAKE);
++	sem_init(&c.ready, 0, 0);
++	pthread_attr_init(&at);
++	pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
++	/* The program's signals are the first thread's to take. */
++	sigfillset(&all);
++	pthread_sigmask(SIG_SETMASK, &all, &old);
++	e = pthread_create(&t, &at, carry, &c);
++	pthread_sigmask(SIG_SETMASK, &old, NULL);
++	if (e)
++		return e;
++	while (sem_wait(&c.ready))
++		;
++	if (!c.err)
++		bu32(out, c.tid);
++	return c.err;
++}
++
  static void direct(char **argv, char **env)
  {
  	static int restored;
-@@ -2663,14 +2855,18 @@ static void direct(char **argv, char **env)
+@@ -2663,14 +2998,22 @@ static void direct(char **argv, char **env)
  		to = stpcpy(to, *v) + 1;
  	for (char **v = env; v && *v; v++)
  		to = stpcpy(to, *v) + 1;
@@ -490,11 +655,15 @@ index 38f5c18..ba4051f 100644
 -	ioctl(dev, KWPROG_IOC_RUN, &(struct kwprog_run){ .id = load.id });
 +	own[dev] = 1;
 +	told = &a->signals;
++	interrupt = &a->interrupt;
++	direct_id = load.id;
 +	/* Returns 1 for what the kernel leaves to this process: serve() that, and go on. */
 +	for (struct kwprog_run run = { .id = load.id, .flags = KWPROG_RUN_UPCALLS }; ioctl(dev, KWPROG_IOC_RUN, &run) == 1; run.flags |= KWPROG_RUN_RESUME)
 +		run.result = upcall((uint8_t *)a + a->request, load.window_len - a->request);
  	e = errno;
 +	told = NULL;
++	interrupt = NULL;
++	direct_id = 0;
 +	own[dev] = 0;
  	if (e == ESTALE) {
  		/* It ran, and dev is closed. The same words as for one that ran through kwwasi. */
@@ -504,7 +673,7 @@ index 38f5c18..ba4051f 100644
  	munmap(a, load.window_len);
  	if (e == ENOENT && restored++ < 8) {
  		close(dev);
-@@ -2687,6 +2883,7 @@ out:
+@@ -2687,6 +3030,7 @@ out:
  /* Descriptor 3, the program's "/", and how its paths are resolved (the top, resolve()). */
  static void preopen(void)
  {
@@ -512,7 +681,7 @@ index 38f5c18..ba4051f 100644
  	const char *mode = getenv("KWWASI_CWD");
  	struct stat c, r;
  	char cwd[4096];
-@@ -2714,6 +2911,11 @@ static void preopen(void)
+@@ -2714,6 +3058,11 @@ static void preopen(void)
  	if (dup3(fd, 3, O_CLOEXEC) < 0)
  		die("dup3");
  	close(fd);
@@ -524,7 +693,7 @@ index 38f5c18..ba4051f 100644
  }
  
  /* A listening TCP socket for "ADDR:PORT" (KWWASI_TCPLISTEN, the top); -1 with errno (EINVAL: not ADDR:PORT). */
-@@ -2843,16 +3045,119 @@ static void module_asked(const uint8_t *payload, uint32_t len)
+@@ -2843,16 +3192,119 @@ static void module_asked(const uint8_t *payload, uint32_t len)
  	mod_fd = -1;
  }
  
@@ -646,7 +815,7 @@ index 38f5c18..ba4051f 100644
  
  		if (h[0] == OP_EXIT)
  			host_exit(payload, h[1]);
-@@ -2864,6 +3169,10 @@ static _Noreturn void serve_requests(void)
+@@ -2864,6 +3316,10 @@ static _Noreturn void serve_requests(void)
  			extend();
  			continue;
  		}
@@ -657,7 +826,7 @@ index 38f5c18..ba4051f 100644
  		r = (struct req){ payload, payload + h[1], 0 };
  		bframe(&out);
  		bu32(&out, 0);
-@@ -2871,8 +3180,14 @@ static _Noreturn void serve_requests(void)
+@@ -2871,8 +3327,14 @@ static _Noreturn void serve_requests(void)
  		if (e)
  			out.len = HDR + 4; /* the errno alone */
  		memcpy(out.p + HDR, &e, 4);
@@ -673,7 +842,7 @@ index 38f5c18..ba4051f 100644
  		host_spoke = 0;
  		btrim(&out);
  	}
-@@ -2952,6 +3267,19 @@ static int spawn_thread(uint32_t arg, int *tid)
+@@ -2952,6 +3414,19 @@ static int spawn_thread(uint32_t arg, int *tid)
  	return e;
  }
  
@@ -693,7 +862,7 @@ index 38f5c18..ba4051f 100644
  int main(int argc, char **argv)
  {
  	int fd;
-@@ -2964,7 +3292,7 @@ int main(int argc, char **argv)
+@@ -2964,7 +3439,7 @@ int main(int argc, char **argv)
  	char cwd[4096];
  
  	if (argc < 3) {
@@ -702,7 +871,7 @@ index 38f5c18..ba4051f 100644
  		return 2;
  	}
  	run = getenv("KWWASI_RUN");
-@@ -2974,7 +3302,11 @@ int main(int argc, char **argv)
+@@ -2974,7 +3449,11 @@ int main(int argc, char **argv)
  		fprintf(stderr, "kwwasi: KWWASI_RUN=%s: not direct, direct-only or vsock\n", run);
  		exit(126);
  	}
@@ -715,7 +884,7 @@ index 38f5c18..ba4051f 100644
  	if (fd < 0 || fstat(fd, &st) < 0)
  		die(argv[1]);
  	mod_fd = high(fd, 530);
-@@ -2984,7 +3316,8 @@ int main(int argc, char **argv)
+@@ -2984,7 +3463,8 @@ int main(int argc, char **argv)
  
  	tcp_listen();
  	preopen();
@@ -748,7 +917,7 @@ index c01c73d..52f74c8 100644
  } catch (e) {
  	process.stderr.write(`[host] boot failed: ${(e as Error).stack ?? e}\n`);
 diff --git a/js/core/prog-serve.ts b/js/core/prog-serve.ts
-index 42e657a..5f3737b 100644
+index 42e657a..0a7ef68 100644
 --- a/js/core/prog-serve.ts
 +++ b/js/core/prog-serve.ts
 @@ -19,7 +19,7 @@
@@ -760,7 +929,19 @@ index 42e657a..5f3737b 100644
  import { type Compiled, type ProgramWorker, WorkerPool } from "./wasi-exec.ts";
  import type { WasiProgramEndpoint } from "./wasi-program.ts";
  
-@@ -35,7 +35,7 @@ export const RUNNING_MAX = 64;
+@@ -28,14 +28,17 @@ const ENOENT = -2, ENOEXEC = -8, EAGAIN = -11, ENOMEM = -12, EFAULT = -14, ENODE
+ const ARGS_HEADER = 32, SCRATCH_MIN = 65536;
+ /** KW_PROG_* (kwprog.c). */
+ const STARTING = 0, RUNS = 1, CALLS = 2, DIED = 3;
+-/** Programs at a time, unless told otherwise: each is a thread, and any user can start them. */
+-export const RUNNING_MAX = 64;
++/**
++ * Programs at a time, and threads of programs, unless told otherwise: each is a thread of the host with some 20 MB,
++ * and any user can start them.
++ */
++export const RUNNING_MAX = 256;
+ /**
+  * Workers kept for the next program, for so long (ms), and only with a memory of at most so many pages of 64 KiB: a
   * worker holds what its last program had until the engine looks, which without another program it does not do. A new
   * one takes some 25 ms more to start. Zig's programs begin with 257 pages, a stack of 16 MiB.
   */
@@ -769,7 +950,16 @@ index 42e657a..5f3737b 100644
  
  /**
   * V8 13.6 (Node 24) may free the machine code between wasm and an imported
-@@ -199,6 +199,8 @@ export class ProgServer {
+@@ -54,6 +57,8 @@ function keep(): void {
+ 
+ interface Served {
+ 	worker: ProgramWorker;
++	/** The program's memory when its threads share it. */
++	program?: WebAssembly.Memory;
+ 	/** The channel, and where in its memory it is. */
+ 	ctl: Int32Array;
+ 	channel: number;
+@@ -199,6 +204,8 @@ export class ProgServer {
  			wasm_prog_end: (id: number): number => {
  				const s = this.#served.get(id);
  				if (!s) return 0;
@@ -778,6 +968,42 @@ index 42e657a..5f3737b 100644
  				// From here on the worker is not inside, or it is dead.
  				const was = s.gate && !s.gone ? Atomics.compareExchange(s.gate, 0, OUT, SHUT) : SHUT;
  				if (was === IN || was === LAST) {
+@@ -315,6 +322,9 @@ export class ProgServer {
+ 		// so much garbage has V8 look for the memories of ended workers, 10 GiB of address space each. Without it those
+ 		// of 240 programs stayed after 300 were killed (Node 24, worker mode, 2026-12-28).
+ 		const window = kernel.slice(pa, pa + len);
++		const [of, arg] = shared ? new Uint32Array(kernel.buffer, call + RANGES + 24, 2) : [0, 0], parent = of ? this.#served.get(of!) : undefined;
++		if (of && !parent?.program) return EINVAL;
++		if (!shared && compiled.memory?.shared) return ENOEXEC;
+ 		const [argc, argvLen, envc, envLen, cwd] = new Uint32Array(window.buffer, 0, ARGS_HEADER >> 2) as unknown as [number, number, number, number, number];
+ 		const args = Math.ceil((ARGS_HEADER + argvLen + envLen) / 16) * 16;
+ 		if (args + SCRATCH_MIN > len) return EFAULT;
+@@ -332,6 +342,7 @@ export class ProgServer {
+ 				memory = new WebAssembly.Memory({ initial: pages, maximum: pages, shared: true });
+ 				this.#memories.set(worker, memory);
+ 			}
++			const program = parent?.program ?? (compiled.memory?.shared ? new WebAssembly.Memory({ initial: compiled.memory.initial, maximum: compiled.memory.maximum!, shared: true }) : undefined);
+ 			const bytes = new Uint8Array(memory.buffer), channel = shared ? call : 0, at = shared ? pa : WINDOW;
+ 			if (shared) bytes.fill(0, channel, channel + WINDOW); // a start before this one failed, perhaps
+ 			else {
+@@ -339,7 +350,7 @@ export class ProgServer {
+ 				bytes.set(window.subarray(0, ARGS_HEADER + argvLen + envLen), WINDOW);
+ 			}
+ 			const s: Served = {
+-				worker, ctl: new Int32Array(memory.buffer, channel, WINDOW >> 2), channel, ...(shared && { gate: new Int32Array(new SharedArrayBuffer(4)) }),
++				worker, program, ctl: new Int32Array(memory.buffer, channel, WINDOW >> 2), channel, ...(shared && { gate: new Int32Array(new SharedArrayBuffer(4)) }),
+ 				bytes, at: at + args, pa: pa + args, va: va + BigInt(args), len: len - args, call, clock, name: new TextDecoder().decode(end < 0 ? strings : strings.subarray(0, end)),
+ 			};
+ 			this.#setClock(s);
+@@ -366,7 +377,7 @@ export class ProgServer {
+ 			const start: DirectStart = {
+ 				t: "start-direct", module: compiled.module,
+ 				...(compiled.memory && { memoryType: { initial: compiled.memory.initial, ...(compiled.memory.maximum === undefined ? {} : { maximum: compiled.memory.maximum }) } }),
+-				name: s.name,
++				name: s.name, program, ...(of && { thread: arg! }),
+ 				memory, channel, ...(shared ? { gate: s.gate!.buffer as SharedArrayBuffer } : { bell: this.bell!.buffer as SharedArrayBuffer }),
+ 				spinUs, clock: shared || !clock ? clock : CLOCK, clocksource: { timeOrigin: performance.timeOrigin, offset: this.#opts.clockOffset().buffer as SharedArrayBuffer },
+ 				window: { pa: s.at, va: s.va, len: s.len },
 diff --git a/js/core/prog-shim.ts b/js/core/prog-shim.ts
 index 3c1e0ab..4b92e50 100644
 --- a/js/core/prog-shim.ts
@@ -1061,7 +1287,7 @@ index 1b12c4e..356d617 100644
      (local $e i32) (local $all i64) (local $done i64) (local $take i32) (local $r i64)
      (if (call $bad (local.get $out) (i64.const 4)) (then (return (i32.const 21))))
 diff --git a/js/core/prog-worker.ts b/js/core/prog-worker.ts
-index 64105fc..a6adada 100644
+index 64105fc..2a92b7e 100644
 --- a/js/core/prog-worker.ts
 +++ b/js/core/prog-worker.ts
 @@ -36,6 +36,7 @@
@@ -1081,7 +1307,18 @@ index 64105fc..a6adada 100644
  /** @internal The channel's size, and with one CPU where the window's copy is. */
  export const WINDOW = 4096;
  /** @internal A worker's gate: it may use the kernel's memory, it does, it never will again; it does, and is to shut it then. */
-@@ -96,7 +99,11 @@ export interface DirectStart {
+@@ -74,6 +77,10 @@ export interface DirectStart {
+ 	module: WebAssembly.Module;
+ 	/** env.memory's limits when the module imports one. */
+ 	memoryType?: { initial: number; maximum?: number };
++	/** env.memory when that is a shared one, the threads' of one program. */
++	program?: WebAssembly.Memory;
++	/** A thread of a program that runs: what it begins with. */
++	thread?: number;
+ 	/** argv[0], for messages. */
+ 	name: string;
+ 	/** The channel and the window's copy, shared; or the kernel's. */
+@@ -96,7 +103,11 @@ export interface DirectStart {
  	args: { pa: number; argc: number; argvLen: number; envc: number; envLen: number; cwd: number };
  }
  
@@ -1094,16 +1331,39 @@ index 64105fc..a6adada 100644
  /** @internal The exit status of a program that trapped, as kwwasi's. */
  export const TRAP_STATUS = 134;
  /** At most this much of a trap's message (bytes). */
-@@ -116,6 +123,8 @@ export function writeCall(buffer: ArrayBufferLike, at: number, nr: 64n | 94n, a0
+@@ -115,7 +126,9 @@ export function writeCall(buffer: ArrayBufferLike, at: number, nr: 64n | 94n, a0
+ /** @internal The result of the call at `at`. */
  export const result = (buffer: ArrayBufferLike, at: number): number => Number(new BigInt64Array(buffer, at + CALL, 8)[7]!);
  /** @internal */
- export const NR_write = 64n, NR_exit_group = 94n;
+-export const NR_write = 64n, NR_exit_group = 94n;
++export const NR_write = 64n, NR_exit = 93n, NR_exit_group = 94n;
 +/** (module (func (export "t") unreachable)) */
 +const UNREACHABLE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 7, 5, 1, 1, 116, 0, 0, 10, 5, 1, 3, 0, 0, 11]);
  /** What the engine throws when its stack ended, for its words. */
  function stackEnd(): unknown {
  	const deeper = (): number => deeper() + 1;
-@@ -147,6 +156,16 @@ function wasiImports<T>(all: Map<string, T>): Record<string, Map<string, T>> {
+@@ -129,6 +142,20 @@ function stackEnd(): unknown {
+ const unbase64 = (s: string): Uint8Array<ArrayBuffer> => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+ /** @internal prog-shim.wat. */
+ export const shimBytes = (): Uint8Array<ArrayBuffer> => unbase64(progShimWasm);
++/** The shim for a program whose threads share its memory: that import, prog.memory, is a shared one of any size. */
++function sharedShimBytes(): Uint8Array<ArrayBuffer> {
++	const b = shimBytes(), name = new TextEncoder().encode("\x04prog\x06memory\x02"), types = 10 + b[9]! % 128 + (b[10]! << 7) + 1;
++	const at = b.findIndex((_, i) => name.every((c, j) => b[i + j] === c)) + name.length;
++	// The import section, right after that of the types: its size has two bytes, and has room for three more.
++	if (b[types] !== 2 || b[at] !== 0 || b[at + 1] !== 0) throw new Error("unkernel: another shim than expected");
++	const size = b[types + 1]! % 128 + (b[types + 2]! << 7) + 3, out = new Uint8Array(b.length + 3);
++	out.set(b.subarray(0, at));
++	out.set([size % 128 | 128, size >> 7], types + 1);
++	out.set([3, 0, 0x80, 0x80, 4], at); // shared, from 0 to 65536 pages
++	out.set(b.subarray(at + 2), at + 5);
++	return out;
++}
++let sharedShim: WebAssembly.Module | undefined;
+ /** @internal prog-keep.wat. */
+ export const keepBytes = (): Uint8Array<ArrayBuffer> => unbase64(progKeepWasm);
+ let tramp: WebAssembly.Module | undefined, shim: WebAssembly.Module | undefined;
+@@ -147,6 +174,16 @@ function wasiImports<T>(all: Map<string, T>): Record<string, Map<string, T>> {
  	}
  	return { wasi_snapshot_preview1: p1, wasi_unstable: p0 };
  }
@@ -1120,7 +1380,7 @@ index 64105fc..a6adada 100644
  let provided: ReturnType<typeof wasiImports> | undefined;
  /** @internal Whether a program can import that function here. */
  export function isProvided(module: string, name: string): boolean {
-@@ -210,7 +229,7 @@ const constant = (value: number | bigint): WebAssembly.Global =>
+@@ -210,7 +247,7 @@ const constant = (value: number | bigint): WebAssembly.Global =>
  	new WebAssembly.Global({ value: typeof value === "bigint" ? "i64" : "i32" } as WebAssembly.GlobalDescriptor, value);
  
  /** @internal Run a program to its end. */
@@ -1129,7 +1389,14 @@ index 64105fc..a6adada 100644
  	const { module, memoryType, memory, channel, window, args } = start, { buffer } = memory;
  	const ctl = new Int32Array(buffer, channel, WINDOW >> 2), words = new Int32Array(buffer);
  	const bell = start.bell && new Int32Array(start.bell), gate = start.gate && new Int32Array(start.gate);
-@@ -271,8 +290,14 @@ export function runDirect(start: DirectStart): void {
+@@ -265,37 +302,133 @@ export function runDirect(start: DirectStart): void {
+ 		if (ended || Atomics.load(ctl, rep) !== Atomics.load(ctl, req)) throw new Error("unkernel: a system call within another");
+ 		// The engine's stack may end in each of these calls (the catch at the end).
+ 		if (last) {
+-			ctl[PAGES >> 2] = progMemory!.buffer.byteLength / 65536;
++			ctl[PAGES >> 2] = start.thread === undefined ? progMemory!.buffer.byteLength / 65536 : 0;
+ 			Atomics.store(ctl, state, EXITED);
+ 		}
  		Atomics.store(ctl, req, n);
  		if (last) ended = true;
  		ring();
@@ -1138,15 +1405,19 @@ index 64105fc..a6adada 100644
 +		if (last) return leaveTo(SHUT);
 +		answered(n);
 +		if (Atomics.load(ctl, state) !== UNWINDS) return;
-+		ctl[PAGES >> 2] = progMemory!.buffer.byteLength / 65536;
++		ctl[PAGES >> 2] = start.thread === undefined ? progMemory!.buffer.byteLength / 65536 : 0;
 +		ended = true;
 +		leaveTo(SHUT);
 +		// A trap and no exception: a C++ program's catch (...) would go on.
 +		(new WebAssembly.Instance(new WebAssembly.Module(UNREACHABLE)).exports.t as () => void)();
  	};
  	/** A call of this file's own (writeCall()); its result. */
- 	const call = (...args: [nr: 64n | 94n, a0: bigint, a1?: bigint, len?: number]): number => {
-@@ -282,20 +307,108 @@ export function runDirect(start: DirectStart): void {
+-	const call = (...args: [nr: 64n | 94n, a0: bigint, a1?: bigint, len?: number]): number => {
++	const call = (...args: [nr: 64n | 93n | 94n, a0: bigint, a1?: bigint, len?: number]): number => {
+ 		if (!inside) enter();
+ 		writeCall(buffer, channel, ...args);
+-		hop(args[0] === NR_exit_group ? 1 : 0);
++		hop(args[0] === NR_write ? 0 : 1);
  		return ended ? 0 : result(buffer, channel);
  	};
  
@@ -1227,6 +1498,8 @@ index 64105fc..a6adada 100644
 +			return body;
 +		},
 +		signals: () => {
++			// The carrier notes them for the first thread. Another asks only where it waits for one.
++			if (start.thread !== undefined) return true;
 +			enter();
 +			const some = Atomics.load(k32, header + 5) !== 0;
 +			leave();
@@ -1241,9 +1514,10 @@ index 64105fc..a6adada 100644
  	try {
 -		const { table, ...all } = new WebAssembly.Instance(trampModule()).exports;
 -		const wasi = Object.fromEntries(Object.entries(wasiImports(new Map(Object.entries(all)))).map(([module, fns]) => [module, Object.fromEntries(fns)]));
+-		const imported = memoryType && new WebAssembly.Memory(memoryType);
 +		const { table, wasi } = spare ?? makeTramp();
 +		spare = undefined;
- 		const imported = memoryType && new WebAssembly.Memory(memoryType);
++		const imported = start.program ?? (memoryType && new WebAssembly.Memory(memoryType));
 +		const linux = directImports(module, port, direct);
 +		if (linux && !gate) throw new RangeError("a program for Linux needs a kernel with several CPUs");
  		const program = new WebAssembly.Instance(module, {
@@ -1254,11 +1528,11 @@ index 64105fc..a6adada 100644
  		progMemory = imported ?? program.memory as WebAssembly.Memory;
 -		broken = new WebAssembly.Instance((shim ??= new WebAssembly.Module(shimBytes())), {
 +		linux?.setMemory(progMemory);
-+		const shimmed = new WebAssembly.Instance((shim ??= new WebAssembly.Module(shimBytes())), {
++		const shimmed = new WebAssembly.Instance(start.program ? (sharedShim ??= new WebAssembly.Module(sharedShimBytes())) : (shim ??= new WebAssembly.Module(shimBytes())), {
  			hop: {
  				memory, channel: constant(channel), clock: constant(start.clock),
  				...shimImports({
-@@ -307,13 +420,15 @@ export function runDirect(start: DirectStart): void {
+@@ -307,14 +440,18 @@ export function runDirect(start: DirectStart): void {
  				}),
  			},
  			prog: { memory: progMemory },
@@ -1270,14 +1544,27 @@ index 64105fc..a6adada 100644
  				cwd: constant(args.cwd),
  			},
 -		} as WebAssembly.Imports).exports.broken as WebAssembly.Global;
+-		run = program._start as () => void;
 +		} as WebAssembly.Imports).exports;
 +		broken = shimmed.broken as WebAssembly.Global;
 +		forget = shimmed.forget as () => void;
- 		run = program._start as () => void;
++		const begin = program.wasi_thread_start as (tid: number, arg: number) => void, { thread } = start;
++		if (thread !== undefined && !begin) throw new RangeError("a program without wasi_thread_start");
++		run = thread === undefined ? program._start as () => void : () => begin(0, thread);
  	} catch (e) {
  		const room = new Uint8Array(MESSAGE_MAX);
+ 		// A LinkError: a WASI import of another type than the shim's. A RangeError: V8 has no room for the memory
+@@ -335,7 +472,7 @@ export function runDirect(start: DirectStart): void {
+ 		ring();
+ 		leave();
+ 		run();
+-		call(NR_exit_group, 0n);
++		call(start.thread === undefined ? NR_exit_group : NR_exit, 0n);
+ 	} catch (e) {
+ 		if (shut()) return; // it was ended, or it is the shim's trap after proc_exit()
+ 		try {
 diff --git a/js/core/prog.ts b/js/core/prog.ts
-index b1716d3..772f187 100644
+index b1716d3..4ecae03 100644
 --- a/js/core/prog.ts
 +++ b/js/core/prog.ts
 @@ -16,6 +16,7 @@
@@ -1288,7 +1575,7 @@ index b1716d3..772f187 100644
  import { type Compiled, importedMemory, ModuleCache, tooMany, wasiSharedChannelAvailable } from "./wasi-exec.ts";
  import { WASI_MEMORY } from "./wasi-common.ts";
  import type { WasiProgramEndpoint } from "./wasi-program.ts";
-@@ -65,7 +66,7 @@ export interface ProgStats {
+@@ -65,13 +66,13 @@ export interface ProgStats {
   * chooses, whose wrapper nothing keeps (shimImports()).
   */
  function foreign({ module, name, kind }: WebAssembly.ModuleImportDescriptor): string | undefined {
@@ -1297,6 +1584,13 @@ index b1716d3..772f187 100644
  		: kind === "memory" && module === WASI_MEMORY.module && name === WASI_MEMORY.name;
  	return known ? undefined : `it imports ${module}.${name}`;
  }
+ 
+ const unfitMemory = (memory: Compiled["memory"]): string | undefined =>
+-	memory?.memory64 ? "a 64-bit memory" : memory?.shared ? "a shared memory" : undefined;
++	memory?.memory64 ? "a 64-bit memory" : undefined;
+ 
+ /** Why a module cannot run here, as far as its first bytes tell: before it is all taken from the guest and compiled. */
+ function unfitStart(bytes: Uint8Array): string | undefined {
 diff --git a/js/core/shm.ts b/js/core/shm.ts
 index ba653a4..36dcc57 100644
 --- a/js/core/shm.ts
@@ -1585,7 +1879,7 @@ index eef889f..ed30f02 100644
  }
  
 diff --git a/js/core/wasi-program.ts b/js/core/wasi-program.ts
-index d46c034..4480dae 100644
+index d46c034..5ecfd64 100644
 --- a/js/core/wasi-program.ts
 +++ b/js/core/wasi-program.ts
 @@ -68,13 +68,15 @@
@@ -1614,7 +1908,23 @@ index d46c034..4480dae 100644
  /** @internal The token in MODULE and THREAD frames (kwwasi.c TOKEN). */
  export const WASI_TOKEN_BYTES = 16;
  const R_READ = 16;
-@@ -153,7 +156,7 @@ export const HOST_FUNCTIONS: ReadonlyMap<string, readonly string[]> = new Map([
+@@ -117,7 +120,7 @@ const R_SPAWN = 43;
+ const R_ALLOCATE = 44;
+ const R_SYSCALL = 45;
+ const R_SPAWN_PROC = 46;
+-const R_SIGACTION = 47;
++const R_SIGACTION = 47, R_THREAD = 51;
+ const R_SIGTAKE = 48;
+ const R_SIGFD = 49;
+ const R_HAS_SYSCALL = 50;
+@@ -147,13 +150,13 @@ export const LINUX_MODULE = "unkernel_linux_v0";
+  * be served beside it; `v0` may still change without another name.
+  */
+ export const HOST_FUNCTIONS: ReadonlyMap<string, readonly string[]> = new Map([
+-	[POSIX_MODULE, ["start_info", "start_cwd", "spawn", "wait", "kill", "sigaction", "sigtake", "sigfd", "pipe", "dup", "dup2"]],
++	[POSIX_MODULE, ["start_info", "start_cwd", "spawn", "wait", "kill", "sigaction", "sigtake", "sigfd", "thread", "pipe", "dup", "dup2"]],
+ 	[LINUX_MODULE, ["syscall", "sendmsg", "recvmsg", "has_syscall"]],
+ ]);
  /** The most argument bytes one system call or spawn may carry (kwwasi.c LINUX_MAX). */
  const LINUX_MAX = 1 << 20;
  /** arm64's numbers of the system calls that this side makes or looks at. */
@@ -1843,7 +2153,16 @@ index d46c034..4480dae 100644
  				if (!this.#inside(size, 4) || (fits && !this.#inside(buf, need))) return E.FAULT;
  				u32(size, need);
  				if (!fits) return E.RANGE;
-@@ -1134,11 +1244,19 @@ class Program {
+@@ -1098,6 +1208,8 @@ class Program {
+ 			sigtake: (mask: bigint, out: number) => this.#sigtake(mask, out >>> 0),
+ 			// (i32 *fd)
+ 			sigfd: (out: number) => result(out >>>= 0, 4, () => this.#call(R_SIGFD, new Enc()), (r) => u32(out, this.#u32(r))),
++			// (u32 arg, i32 *tid): a thread, which begins at the export wasi_thread_start(0, arg)
++			thread: (arg: number, out: number) => result(out >>>= 0, 4, () => this.#call(R_THREAD, new Enc().u32(arg >>> 0)), (r) => u32(out, this.#u32(r))),
+ 			// (i32 fds[2]): the reading and the writing end
+ 			pipe: (out: number) => result(out >>>= 0, 8, () => this.#sys(SYS_pipe2, [[OUT, 8], O_CLOEXEC]), (r) => {
+ 				this.#u8.set(r.data.subarray(12, 20), out);
+@@ -1134,11 +1246,19 @@ class Program {
  		};
  	}
  
@@ -1863,7 +2182,7 @@ index d46c034..4480dae 100644
  		const u8 = this.#u8, dv = this.#dv;
  		const req = new Enc(8 + n * 16).u32(nr).u32(n), data: Uint8Array[] = [], outs: Array<[number, number]> = [], imm: number[] = [];
  		let total = 0;
-@@ -1320,6 +1438,10 @@ class Program {
+@@ -1320,6 +1440,10 @@ class Program {
  	 */
  	#sigtake(mask: bigint, out: number): Maybe<number> {
  		if (!this.#inside(out, 8)) return E.FAULT;
@@ -1874,7 +2193,7 @@ index d46c034..4480dae 100644
  		if (this.#sigHint && !Atomics.exchange(this.#ctl!, CH_SIGNAL, 0)) {
  			this.#dv.setBigUint64(out, 0n, true);
  			return E.SUCCESS;
-@@ -1538,7 +1660,7 @@ class Program {
+@@ -1538,7 +1662,7 @@ class Program {
  			if (ours) {
  				const f = own(host[imp.module]!, imp.name);
  				if (imp.name === "sigfd") this.#sigHint = false;

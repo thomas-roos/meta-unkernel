@@ -48,7 +48,7 @@ index a0841be..eb400aa 100644
  {
  }
 diff --git a/arch/wasm/kernel/kwprog.c b/arch/wasm/kernel/kwprog.c
-index c0d7da4..cf88ef6 100644
+index c0d7da4..403be00 100644
 --- a/arch/wasm/kernel/kwprog.c
 +++ b/arch/wasm/kernel/kwprog.c
 @@ -271,6 +271,7 @@ static_assert(offsetof(struct kw_prog_chan, state) == 136);
@@ -59,17 +59,18 @@ index c0d7da4..cf88ef6 100644
  #define KW_PROG_DEAD		3	/* KW_PROG_DIED, if a call is under way */
  /*
   * Start program @id in a thread of the host's that has the kernel's memory,
-@@ -316,6 +317,9 @@ struct kw_prog {
+@@ -316,6 +317,10 @@ struct kw_prog {
  	u32 spin;
  	u32 spin_skip;
  	u32 spin_penalty;
 +	bool upcalls;		/* KWPROG_RUN_UPCALLS */
 +	bool up;		/* the carrier does the program's call */
++	bool thread;		/* KWPROG_RUN_THREAD */
 +	bool interrupted;	/* this call may not wait: kw_prog_interrupted() */
  	unsigned long pc;	/* where the arm64 code entered the program, and its x1 to x8 */
  	u64 regs[8];
  #ifdef CONFIG_SMP
-@@ -343,8 +347,23 @@ static LIST_HEAD(kw_prog_serving_list);
+@@ -343,8 +348,23 @@ static LIST_HEAD(kw_prog_serving_list);
  static DEFINE_SPINLOCK(kw_prog_serving_lock);
  
  static void kw_prog_put(struct kw_prog *p);
@@ -93,7 +94,7 @@ index c0d7da4..cf88ef6 100644
  static void kw_prog_end_fn(struct work_struct *work)
  {
  	struct kw_prog *p = container_of(to_delayed_work(work), struct kw_prog, end);
-@@ -372,6 +391,7 @@ static void kw_prog_end(struct kw_prog *p)
+@@ -372,6 +392,7 @@ static void kw_prog_end(struct kw_prog *p)
  	list_del_init(&p->serving);
  	spin_unlock_irqrestore(&kw_prog_serving_lock, flags);
  #ifdef CONFIG_SMP
@@ -101,7 +102,7 @@ index c0d7da4..cf88ef6 100644
  	kref_get(&p->ref);
  	schedule_delayed_work_on(0, &p->end, 0);
  #else
-@@ -430,6 +450,78 @@ static void __noreturn kw_prog_kill(struct pt_regs *regs, int signo)
+@@ -430,6 +451,78 @@ static void __noreturn kw_prog_kill(struct pt_regs *regs, int signo)
  	do_group_exit(signo);
  }
  
@@ -180,7 +181,7 @@ index c0d7da4..cf88ef6 100644
  /*
   * The calls the shim makes. Not every call can work for a program:
   * execve() and rt_sigreturn() replace a register state that is not running,
-@@ -599,6 +691,24 @@ static void kw_prog_next(struct kw_prog *p, long ret)
+@@ -599,6 +692,24 @@ static void kw_prog_next(struct kw_prog *p, long ret)
  		kw_prog_answer(p, ret);
  }
  
@@ -205,7 +206,7 @@ index c0d7da4..cf88ef6 100644
  /* Is @p in another state than the task last knew? The task asks this before it sleeps. */
  static bool kw_prog_changed(struct kw_prog *p)
  {
-@@ -677,10 +787,25 @@ static void kw_prog_leave_serving(struct pt_regs *regs, struct kw_prog *p, int e
+@@ -677,10 +788,25 @@ static void kw_prog_leave_serving(struct pt_regs *regs, struct kw_prog *p, int e
  	kw_prog_put(p);
  }
  
@@ -232,7 +233,7 @@ index c0d7da4..cf88ef6 100644
  		/* The SVC again: x0 and x8 are set for it (signal.c). */
  		regs->user.pc = p->pc;
  		WRITE_ONCE(p->phase, KW_PROG_TAKEN);
-@@ -704,8 +829,6 @@ void kw_prog_serve(struct pt_regs *regs)
+@@ -704,8 +830,6 @@ void kw_prog_serve(struct pt_regs *regs)
  
  	if (!p->task) {
  		p->task = current;
@@ -241,7 +242,7 @@ index c0d7da4..cf88ef6 100644
  		/* None of its calls was done: the ioctl fails, with nothing changed. */
  		if (unlikely(p->lost)) {
  			kw_prog_leave_serving(regs, p, -ENOENT);
-@@ -715,9 +838,11 @@ void kw_prog_serve(struct pt_regs *regs)
+@@ -715,9 +839,11 @@ void kw_prog_serve(struct pt_regs *regs)
  		 * Not in the ioctl: that holds its file, perhaps by a reference
  		 * that only an unchanged descriptor table makes safe (fdget()).
  		 */
@@ -256,11 +257,16 @@ index c0d7da4..cf88ef6 100644
  	}
  	/* It moved on its way out of the call. */
  	if (p->phase == KW_PROG_BEGUN)
-@@ -756,10 +881,30 @@ void kw_prog_serve(struct pt_regs *regs)
+@@ -756,10 +882,35 @@ void kw_prog_serve(struct pt_regs *regs)
  		if (!p->step)
  			kw_prog_take(p);
  		c = &kw_prog_calls_of(p)->call[p->step];
 -		if (!kw_prog_allowed(c->nr, c->args[1])) {
++		/* Its last call: the carrier's thread has things to give back, and ends as any. */
++		if (p->thread && c->nr == __NR_exit) {
++			kw_prog_leave_serving(regs, p, 0);
++			return;
++		}
 +		if (p->upcalls && c->nr == KWPROG_UPCALL) {
 +			p->up = true;
 +			memcpy(&regs->user.x[1], p->regs, sizeof(p->regs));
@@ -288,7 +294,7 @@ index c0d7da4..cf88ef6 100644
  		regs->user.x[8] = c->nr;
  		for (int i = 0; i < ARRAY_SIZE(c->args); i++)
  			regs->user.x[i] = c->args[i];
-@@ -771,8 +916,13 @@ void kw_prog_serve(struct pt_regs *regs)
+@@ -771,8 +922,13 @@ void kw_prog_serve(struct pt_regs *regs)
  
  	kw_charge_entry(cpu);
  	WRITE_ONCE(p->phase, KW_PROG_BEGUN);
@@ -302,7 +308,7 @@ index c0d7da4..cf88ef6 100644
  	kw_prog_done(regs, p);
  	/* What came meanwhile, while the program goes on. */
  	if (kw_prog_slice_over(cpu))
-@@ -1070,7 +1220,7 @@ static int kw_prog_load(struct file *file, struct kw_prog_file *pf,
+@@ -1070,7 +1226,7 @@ static int kw_prog_load(struct file *file, struct kw_prog_file *pf,
   * Nor may anybody share the descriptors, some of which are closed, or (a
   * vfork() child) the memory, which has the window.
   */
@@ -311,7 +317,7 @@ index c0d7da4..cf88ef6 100644
  {
  	struct sighand_struct *sighand = current->sighand;
  	bool plain = true;
-@@ -1079,6 +1229,8 @@ static bool kw_prog_plain_process(void)
+@@ -1079,6 +1235,8 @@ static bool kw_prog_plain_process(void)
  	if (!thread_group_empty(current) || refcount_read(&sighand->count) != 1 ||
  	    atomic_read(&current->files->count) != 1 || READ_ONCE(current->vfork_done))
  		return false;
@@ -320,10 +326,12 @@ index c0d7da4..cf88ef6 100644
  	spin_lock_irq(&sighand->siglock);
  	for (i = 0; i < _NSIG && plain; i++) {
  		__sighandler_t h = sighand->action[i].sa.sa_handler;
-@@ -1089,8 +1241,20 @@ static bool kw_prog_plain_process(void)
+@@ -1089,17 +1247,59 @@ static bool kw_prog_plain_process(void)
  	return plain;
  }
  
+-/* Start program @id in a thread of the host's, and serve it from the way back to user mode on. */
+-static int kw_prog_enter(struct kw_prog *p, u32 id)
 +/*
 + * Where RUN returns to, with its registers. Taken in the call: on the way out
 + * of it a signal may put its handler's in their place.
@@ -336,22 +344,61 @@ index c0d7da4..cf88ef6 100644
 +	memcpy(p->regs, &regs->user.x[1], sizeof(p->regs));
 +}
 +
- /* Start program @id in a thread of the host's, and serve it from the way back to user mode on. */
--static int kw_prog_enter(struct kw_prog *p, u32 id)
-+static int kw_prog_enter(struct kw_prog *p, u32 id, bool upcalls)
++/* Program @id is this process's: a thread may share its memory. */
++static bool kw_prog_own(u32 id)
++{
++	struct kw_prog *q;
++	bool own = false;
++
++	spin_lock_irq(&kw_prog_serving_lock);
++	list_for_each_entry(q, &kw_prog_serving_list, serving)
++		if (q->id == id && q->task && q->upcalls)
++			own = same_thread_group(q->task, current);
++	spin_unlock_irq(&kw_prog_serving_lock);
++	return own;
++}
++
++/*
++ * Start program @id in a thread of the host's, and serve it from the way back
++ * to user mode on. @of: as a thread of that program, which begins with @arg.
++ */
++static int kw_prog_enter(struct kw_prog *p, u32 id, u32 flags, u32 of, u32 arg)
  {
++	bool upcalls = flags & KWPROG_RUN_UPCALLS;
  	int err;
  
-@@ -1098,7 +1262,7 @@ static int kw_prog_enter(struct kw_prog *p, u32 id)
+ 	if (!p || !p->uaddr || p->id != id)
  		return -ENOENT;
  	if (p->started || current->thread.prog)
  		return -EBUSY;
 -	if (!kw_prog_plain_process())
-+	if (!kw_prog_plain_process(upcalls))
++	if (of) {
++#ifdef CONFIG_SMP
++		if (!upcalls || !kw_prog_own(of))
++			return -EINVAL;
++		/* The host's, until it starts the thread. */
++		p->chan->ranges[6] = of;
++		p->chan->ranges[7] = arg;
++		p->thread = true;
++#else
++		return -EOPNOTSUPP;
++#endif
++	} else if (!kw_prog_plain_process(upcalls)) {
  		return -EINVAL;
++	}
  	/* Interrupted, the ioctl starts over, and finds the thread on its way. */
  	if (list_empty(&p->serving)) {
-@@ -1127,11 +1291,24 @@ static int kw_prog_enter(struct kw_prog *p, u32 id)
+ 		p->clock = kw_prog_own_clock();
+@@ -1113,6 +1313,8 @@ static int kw_prog_enter(struct kw_prog *p, u32 id)
+ 		list_add_tail(&p->serving, &kw_prog_serving_list);
+ 		spin_unlock_irq(&kw_prog_serving_lock);
+ 	}
++	if (flags & KWPROG_RUN_START)
++		return 0;
+ 	if (p->lost) {
+ 		kw_prog_end(p);
+ 		return -ENOENT;		/* as if it had been loaded only */
+@@ -1127,11 +1329,24 @@ static int kw_prog_enter(struct kw_prog *p, u32 id)
  		return err == -ESTALE ? -EIO : err;
  	}
  	p->started = true;
@@ -376,12 +423,13 @@ index c0d7da4..cf88ef6 100644
  static long kw_prog_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
  {
  	struct kw_prog_file *pf = file->private_data;
-@@ -1157,11 +1334,14 @@ static long kw_prog_ioctl(struct file *file, unsigned int cmd, unsigned long arg
+@@ -1157,11 +1372,16 @@ static long kw_prog_ioctl(struct file *file, unsigned int cmd, unsigned long arg
  	case KWPROG_IOC_RUN:
  		if (copy_from_user(&run, (void __user *)arg, sizeof(run)))
  			return -EFAULT;
 -		if (run.flags || memchr_inv(run.reserved, 0, sizeof(run.reserved)))
-+		if ((run.flags & ~(KWPROG_RUN_UPCALLS | KWPROG_RUN_RESUME)) || memchr_inv(run.reserved, 0, sizeof(run.reserved)))
++		if ((run.flags & ~(KWPROG_RUN_UPCALLS | KWPROG_RUN_RESUME | KWPROG_RUN_START)) || memchr_inv(run.reserved, 0, sizeof(run.reserved)) ||
++		    (!run.thread_of && run.thread_arg))
  			return -EINVAL;
  		if (mutex_lock_interruptible(&pf->lock))
  			return -ERESTARTSYS;
@@ -389,7 +437,8 @@ index c0d7da4..cf88ef6 100644
 +		if (run.flags & KWPROG_RUN_RESUME)
 +			ret = kw_prog_resume(pf->prog, run.id, run.result);
 +		else
-+			ret = kw_prog_enter(pf->prog, run.id, run.flags & KWPROG_RUN_UPCALLS);
++			ret = kw_prog_enter(pf->prog, run.id, run.flags,
++					    run.thread_of, run.thread_arg);
  		mutex_unlock(&pf->lock);
  		return ret;
  	}
@@ -420,7 +469,7 @@ index 81794a5..a1ddca1 100644
  			continue;
  		}
 diff --git a/include/uapi/linux/kwprog.h b/include/uapi/linux/kwprog.h
-index 42b5d36..7871c56 100644
+index 42b5d36..56fe02a 100644
 --- a/include/uapi/linux/kwprog.h
 +++ b/include/uapi/linux/kwprog.h
 @@ -43,7 +43,9 @@ struct kwprog_args {
@@ -434,7 +483,7 @@ index 42b5d36..7871c56 100644
  	char strings[];
  };
  
-@@ -62,10 +64,24 @@ struct kwprog_args {
+@@ -62,10 +64,36 @@ struct kwprog_args {
  
  struct kwprog_run {
  	__u32 id;		/* in */
@@ -442,7 +491,14 @@ index 42b5d36..7871c56 100644
 -	__u32 reserved[6];	/* 0 */
 +	__u32 flags;		/* in: KWPROG_RUN_* */
 +	__s64 result;		/* in: KWPROG_RUN_RESUME: of the upcall */
-+	__u32 reserved[4];	/* 0 */
++	/*
++	 * In: not 0: as a thread of that program of the same process, whose memory
++	 * it shares; it begins at its export wasi_thread_start(0, thread_arg).
++	 * RUN returns 0 when it ended.
++	 */
++	__u32 thread_of;
++	__u32 thread_arg;
++	__u32 reserved[2];	/* 0 */
  };
  
 +/*
@@ -455,6 +511,11 @@ index 42b5d36..7871c56 100644
 + */
 +#define KWPROG_RUN_UPCALLS	1
 +#define KWPROG_RUN_RESUME	2
++/*
++ * Only start it, which fails when there are too many; a RUN without this flag
++ * then goes on.
++ */
++#define KWPROG_RUN_START	4
 +/* The number of such a call; beyond those of the system calls. */
 +#define KWPROG_UPCALL		0x10000
 +
