@@ -1,36 +1,38 @@
 FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
 
-# DISTRO unkernel-wasm: the same source, as WebAssembly. LZDoom and not GZDoom,
-# as it has a software renderer: there is no GL for WebAssembly programs.
-WASM_CLASS = ""
-WASM_CLASS:class-target:unkernel-wasm = "wasm-cmake ptest"
-inherit_defer ${WASM_CLASS}
+# Machine unkernel-wasm32: LZDoom and not GZDoom, as it has a software renderer:
+# there is no GL for WebAssembly programs.
+WASM_PTEST = ""
+WASM_PTEST:wasm32 = "ptest"
+inherit_defer ${WASM_PTEST}
 
 # meta-doom's own patch has no Upstream-Status.
 ERROR_QA:remove:unkernel-wasm = "patch-status"
 
-SRC_URI:append:unkernel-wasm = " file://0001-Build-as-WebAssembly-without-threads.patch \
-                                 file://run-ptest"
+SRC_URI:append:wasm32 = " file://0001-CMake-no-position-independent-executable-for-WebAsse.patch \
+                          file://0002-cmdlib.h-include-time.h-for-time_t.patch \
+                          file://run-ptest"
 
-DEPENDS:remove:class-target:unkernel-wasm = "libsdl2"
-DEPENDS:append:class-target:unkernel-wasm = " libsdl2-wasm fts-wasm"
+# Without bzip2 and zlib CMake takes the native ones.
+DEPENDS:append:wasm32 = " bzip2 fts zlib"
 
 # lemon.c has function definitions from before C89, which C23 no longer takes.
 CFLAGS:append:class-native:unkernel-wasm = " -std=gnu17"
 # The target's build needs only these; the engine does not compile with a new gcc.
 OECMAKE_TARGET_COMPILE:class-native:unkernel-wasm = "re2c lemon zipdir arithchk qnan"
+# These do without SDL2, whose native recipe needs mesa's. Only CMake asks for it.
+# Both names: native.bbclass renames it after the first look, and forgets this line then.
+DEPENDS:remove:class-native:unkernel-wasm = "libsdl2 libsdl2-native"
+EXTRA_OECMAKE:append:class-native:unkernel-wasm = " -DSDL2_INCLUDE_DIR=/unused -DSDL2_LIBRARY=/unused"
 do_install:class-native:unkernel-wasm() {
     install -d ${D}${bindir}
 }
 EXTRA_OECMAKE:append:unkernel-wasm = " -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DNO_GTK=ON -DSEND_ANON_STATS=OFF"
 
-OECMAKE_C_FLAGS:append:class-target:unkernel-wasm = " -D_7ZIP_AFFINITY_DISABLE"
-# Zig forbids __DATE__, but clang takes it from SOURCE_DATE_EPOCH.
-OECMAKE_CXX_FLAGS:append:class-target:unkernel-wasm = " -Wno-date-time"
-
+CFLAGS:append:wasm32 = " -D_7ZIP_AFFINITY_DISABLE"
 # --no-gc-sections: the engine finds its classes through sections that nothing refers to.
-WASM_CMAKE_LDFLAGS = "-L${WASM_SYSROOT}/lib -Wl,--entry,_start -Wl,--no-gc-sections -Wl,-z,stack-size=1048576 -s"
-EXTRA_OECMAKE:append:class-target:unkernel-wasm = " \
+TARGET_LDFLAGS:append:pn-lzdoom:wasm32 = " -Wl,--no-gc-sections"
+EXTRA_OECMAKE:append:wasm32 = " \
     -DFORCE_CROSSCOMPILE=ON -DNO_OPENMP=ON -DTC_USE_SSE2=OFF \
-    -DSDL2_INCLUDE_DIR=${WASM_SYSROOT}/include/SDL2 \
-    -DSDL2_LIBRARY='${WASM_SYSROOT}/lib/libSDL2.a;${WASM_SYSROOT}/lib/libfts.a'"
+    -DSDL2_INCLUDE_DIR=${STAGING_INCDIR}/SDL2 \
+    -DSDL2_LIBRARY='${STAGING_LIBDIR}/libSDL2.a;${STAGING_LIBDIR}/libfts.a'"
