@@ -67,11 +67,11 @@ Signed-off-by: Thomas Roos <thomas@roosesweb.de>
  src/string/wasm32/memmove.c            |    2 +
  src/string/wasm32/memset.c             |    2 +
  src/thread/wasm32/__unmapself.c        |    9 +
- src/thread/wasm32/clone.c              |  160 +++++
+ src/thread/wasm32/clone.c              |  167 +++++
  src/thread/wasm32/pthread_cancel.c     |   55 ++
  src/thread/wasm32/pthread_getattr_np.c |   15 +
  src/unistd/wasm32/setxid.c             |   91 +++
- 48 files changed, 3368 insertions(+)
+ 48 files changed, 3375 insertions(+)
 
 diff --git a/arch/wasm32/atomic_arch.h b/arch/wasm32/atomic_arch.h
 new file mode 100644
@@ -2601,7 +2601,7 @@ index 0000000..c543a55
 +hidden void __wasm_memory_lock(void);
 +hidden void __wasm_memory_unlock(void);
 +hidden long __wasm_unmap(size_t, size_t);
-+/* The end of the memory in use. With threads there is more: all_memory() in clone.c. */
++/* The end of the memory in use. With threads there is more: spare_memory() in clone.c. */
 +hidden size_t __wasm_memory_end(void);
 +#endif
 diff --git a/src/linux/wasm32/setgroups.c b/src/linux/wasm32/setgroups.c
@@ -3391,7 +3391,7 @@ new file mode 100644
 index 0000000..2479396
 --- /dev/null
 +++ b/src/thread/wasm32/clone.c
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,167 @@
 +/*
 + * A thread: another instance of the program on the same memory, in a worker
 + * of the host's. It begins at wasi_thread_start() with nothing of its own but
@@ -3441,16 +3441,23 @@ index 0000000..2479396
 +hidden _Thread_local int __wasm_thread;
 +
 +/*
-+ * All the memory there can be, before there is a second thread. V8 (seen with
-+ * 14.x) checks memory.copy and memory.fill against a size that a thread may not
-+ * have heard of yet when another one has just made the memory larger, and ends
-+ * the program. So it does not grow while there are threads. What nobody has
-+ * written takes no memory. One page less than 4 GiB: the size fits in 32 bits.
++ * Memory to spare, before there is a second thread: 512 MiB more than is in use.
++ * V8 (seen with 14.x) checks memory.copy and memory.fill against a size that a
++ * thread may not have heard of yet when another one has just made the memory
++ * larger, and ends the program. So with threads it grows only when this is used
++ * up. Not all of 4 GiB: Chrome ends the page at 32 GiB for all programs in it,
++ * also of memory that nobody has written. One page less than 4 GiB at most: the
++ * size fits in 32 bits.
 + */
-+static void all_memory(void)
++#define SPARE 0x2000u
++static void spare_memory(void)
 +{
-+	/* A child of fork() starts with what is in use, and does this again. */
-+	for (size_t n = 0xffff - __builtin_wasm_memory_size(0); n && __builtin_wasm_memory_grow(0, n) == (size_t)-1; n /= 2);
++	size_t have = __builtin_wasm_memory_size(0), want = (__wasm_memory_end() >> 16) + SPARE;
++
++	/* pthread_create() has counted the new one. A child of fork() begins with what is in use, and with no other. */
++	if (libc.threads_minus_1 > 1) return;
++	if (want > 0xffff) want = 0xffff;
++	for (size_t n = want > have ? want - have : 0; n && __builtin_wasm_memory_grow(0, n) == (size_t)-1; n /= 2);
 +}
 +
 +int __clone(int (*f)(void *), void *stack, int flags, void *arg, ...)
@@ -3472,8 +3479,8 @@ index 0000000..2479396
 +		args->start_func = call_no_result;
 +		args->start_arg = s;
 +	}
-+	all_memory();
 +	__wasm_threaded = 1;
++	spare_memory();
 +	va_end(ap); /* the last is __thread_list_lock */
 +	/* It has this one's ids: all changes so far must be in them. */
 +	if (__wasm_ids_seen != __wasm_ids_made) __wasm_ids_follow();

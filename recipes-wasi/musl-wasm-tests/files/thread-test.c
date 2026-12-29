@@ -430,6 +430,21 @@ static int timers(void)
 	return !late && !memcmp(gone, ticks, sizeof(gone));
 }
 
+// Not all of 4 GiB, which few programs at a time could have in a browser, but more than the reserve when asked for.
+static int memory_held(void)
+{
+	size_t held = __builtin_wasm_memory_size(0) >> 4; // in MiB
+	char *big = mmap(0, 700 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	int ok = held >= 512 && held < 1024 && big != MAP_FAILED;
+
+	if (big != MAP_FAILED) {
+		big[(700 << 20) - 1] = 1;
+		munmap(big, 700 << 20);
+	}
+	if (!ok) printf("# %zu MiB held, mmap: %p\n", held, (void *)big);
+	return ok;
+}
+
 int main(void)
 {
 	int ok = 1;
@@ -468,5 +483,6 @@ int main(void)
 	ok = 1;
 	for (int i = 0; i < 1000 && ok; i++) ok = run(leave, 1, 33, 0);
 	check("1000 threads one after another", ok);
+	check("the memory held", memory_held());
 	return failed;
 }
