@@ -190,6 +190,26 @@
                 ]
             },
             {
+                "name": "yocto-dev",
+                "description": "Example: an image that builds core-image-minimal itself, in the browser, with VS Code in the page: unkernel-image-yocto-dev",
+                "bb-layers": [
+                    "openembedded-core/meta",
+                    "meta-yocto/meta-yocto-bsp",
+                    "meta-yocto/meta-poky",
+                    "meta-openembedded/meta-oe"
+                ],
+                "bb-layers-file-relative": [
+                    "."
+                ],
+                "oe-fragments": [
+                    "oe-core/yocto/sstate-mirror-cdn",
+                    "oe-core/yocto/root-login-with-empty-password",
+                    "distro/poky-altcfg",
+                    "machine/unkernel",
+                    "unkernel/yocto-dev"
+                ]
+            },
+            {
                 "name": "tiny",
                 "description": "The smallest: unkernel-image-tiny, a static busybox in an initramfs on a minimal kernel (DISTRO unkernel-tiny)",
                 "bb-layers": [
