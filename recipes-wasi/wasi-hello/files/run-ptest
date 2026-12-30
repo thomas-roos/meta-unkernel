@@ -1,0 +1,14 @@
+#!/bin/sh
+# Needs a host that serves WASI programs: the web page, or the CLI's --wasi.
+rc=0
+check() {
+	if [ "$2" = "$3" ]; then echo "PASS: $1"; else echo "FAIL: $1: got '$2'"; rc=1; fi
+}
+expect="Hello from WebAssembly, on $(head -n 1 /etc/os-release)"
+
+check "is a wasm module" "$(dd if=/usr/bin/wasi-hello bs=1 skip=1 count=3 2>/dev/null)" "asm"
+check "reads the guest's files" "$(wasi-hello)" "$expect"
+check "works in a pipe" "$(wasi-hello | cat)" "$expect"
+wasi-hello > /dev/full
+check "reports a failed write" "$?" "1"
+exit $rc

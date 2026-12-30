@@ -1,0 +1,94 @@
+#!/bin/sh
+# yocto-build [bitbake's arguments]: builds an image of the Yocto LTS release in this guest,
+# core-image-minimal unless the arguments or the disk name another target. With the disk that
+# scripts/yocto-cache.sh makes it needs no network: the layers, the results of the Yocto Project's
+# mirror and the sources are on it.
+set -e
+dir=${YOCTO_DIR:-$HOME/yocto}
+mkdir -p "$dir"
+cd "$dir"
+cache=/run/yocto-cache
+if ! mountpoint -q $cache && disk=$(sudo blkid -L yocto-cache); then
+    sudo mkdir -p $cache
+    sudo mount -o ro "$disk" $cache
+fi
+get() { # DIR BRANCH URI
+    [ -d "$1" ] || { rm -rf "$1.part"; git clone --depth 1 -b "$2" "$3" "$1.part" && mv "$1.part" "$1" && return
+        echo "yocto-build needs the disk of scripts/yocto-cache.sh (?more= in the page's address) or a network." >&2
+        exit 1; }
+}
+if mountpoint -q $cache; then
+    layers=$cache/layers
+else
+    layers=$dir
+    get bitbake 2.18 https://git.openembedded.org/bitbake
+    get openembedded-core wrynose https://git.openembedded.org/openembedded-core
+    get meta-yocto wrynose https://git.yoctoproject.org/meta-yocto
+fi
+
+# Hello World, to change: its source, recipe and image. useradd has put it there already.
+hello=$HOME/meta-hello
+[ -d "$hello" ] || cp -R /etc/skel/meta-hello "$hello"
+
+if [ ! -e build/conf/local.conf ]; then
+    mkdir -p build/conf
+    cat > build/conf/bblayers.conf <<CONF
+LCONF_VERSION = "7"
+# The machine unkernel, as the layer meta-unkernel has it.
+BBPATH = "\${TOPDIR}:/usr/share/yocto-dev"
+BBFILES = "/usr/share/yocto-dev/recipes-core/*/*.bb"
+BBLAYERS = "$layers/openembedded-core/meta $layers/meta-yocto/meta-poky $hello"
+CONF
+    cat > build/conf/local.conf <<CONF
+MACHINE = "${MACHINE:-unkernel}"
+DISTRO = "poky"
+CONF_VERSION = "2"
+BB_SIGNATURE_HANDLER = "OEEquivHash"
+BB_HASHSERVE = "auto"
+INHERIT += "rm_work"
+# "yocto-build hello" is the smallest target. Its program stays, to run it.
+RM_WORK_EXCLUDE = "hello"
+# This image is no distribution that the Yocto Project tests on.
+SANITY_TESTED_DISTROS:forcevariable = ""
+# The page that boots it is there already.
+EXTRA_IMAGEDEPENDS:remove = "unkernel-web:do_deploy"
+# The page boots erofs. The machine asks for ext4 too.
+IMAGE_FSTYPES:forcevariable = "erofs"
+# The mirror's mkfs.erofs has no zstd, which the machine asks for.
+EXTRA_IMAGECMD:erofs:forcevariable = "-zlz4hc -C65536 -L kwroot"
+CONF
+    if [ "$layers" = "$dir" ]; then
+        # Nearly everything comes from the Yocto Project's mirror.
+        echo 'require conf/fragments/yocto/sstate-mirror-cdn.conf' >> build/conf/local.conf
+    else
+        cat >> build/conf/local.conf <<CONF
+# The same from the disk.
+BB_NO_NETWORK = "1"
+SSTATE_MIRRORS = "file://.* file://$cache/sstate/PATH"
+INHERIT += "own-mirrors"
+SOURCE_MIRROR_URL = "file://$cache/downloads"
+CONF
+        mkdir -p build/cache
+        cp $cache/hashserv.db build/cache/
+        # What the disk's target was built with.
+        [ ! -e $cache/local.conf ] || cat $cache/local.conf >> build/conf/local.conf
+    fi
+fi
+export BITBAKEDIR="$layers/bitbake"
+# BitBake's Python in WebAssembly (yocto-dev-python). YOCTO_PYTHON=native: the image's own.
+if [ -d /usr/lib/yocto-dev/bin ] && [ "$YOCTO_PYTHON" != native ]; then
+    PATH=/usr/lib/yocto-dev/bin:$PATH
+fi
+# The layers may be on a read-only disk.
+export PYTHONPYCACHEPREFIX="$dir/pycache"
+targets=${*:-$(cat $cache/target 2>/dev/null || echo core-image-minimal)}
+# Without bash it looks for itself in the current directory.
+cd "$layers/openembedded-core"
+set -- "$dir/build"
+. ./oe-init-build-env > /dev/null
+# shellcheck disable=SC2086 # several words
+bitbake $targets
+# The newest image, for the page's button "Boot the image".
+# shellcheck disable=SC2012 # names that BitBake made
+image=$(ls -t "$dir"/build/tmp/deploy/images/*/*.rootfs.erofs 2>/dev/null | head -n 1)
+[ -z "$image" ] || ln -sfn "$image" "$dir/image.erofs"

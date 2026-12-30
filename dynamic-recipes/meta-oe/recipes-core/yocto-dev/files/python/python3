@@ -1,0 +1,9 @@
+#!/bin/sh
+# Python for BitBake: the one in WebAssembly, but under pseudo (LD_PRELOAD) the image's own.
+# BitBake clears the environment, so what the program needs is set at each start.
+case "$LD_PRELOAD" in
+*pseudo*) exec /usr/bin/python3 "$@" ;;
+esac
+dir=@LIBDIR@/yocto-dev
+KWWASI_RUN=direct-only PYTHONHOME=$dir/wasm/usr PYTHONPATH=$dir/python BB_PYTHON=$dir/bin/python3 \
+    exec $dir/wasm/usr/bin/python3 "$@"

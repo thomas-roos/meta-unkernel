@@ -1,0 +1,18 @@
+From: Thomas Roos <thomas@roosesweb.de>
+Date: Tue, 29 Dec 2026 12:00:00 +0100
+Subject: [PATCH] cmdlib.h: include time.h for time_t
+
+libc++ no longer includes it along with other headers.
+
+Upstream-Status: Inappropriate [lzdoom has no more releases]
+---
+--- a/src/cmdlib.h
++++ b/src/cmdlib.h
+@@ -4,6 +4,7 @@
+ #define __CMDLIB__
+ 
+ 
++#include <time.h>
+ #include "doomtype.h"
+ #include "doomdef.h"
+ #include "m_fixed.h"

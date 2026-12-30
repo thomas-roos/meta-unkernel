@@ -1,0 +1,12 @@
+#!/bin/sh
+# Starts the engine without a display up to the title screen's start: this reads
+# the pk3 files, compiles all its scripts and loads the game data.
+out=$(HOME=/tmp SDL_VIDEODRIVER=dummy lzdoom -iwad /usr/share/games/doom/freedoom1.wad -norun 2>&1 < /dev/null)
+check() {
+    if echo "$out" | grep -q "$2"; then echo "PASS: $1"; else echo "FAIL: $1"; bad=1; fi
+}
+check "game data loads" "adding .*freedoom1.wad, [0-9]* lumps"
+check "scripts compile" "script parsing took"
+check "play loop starts" "P_Init: Init Playloop state"
+if echo "$out" | grep -qE "[1-9][0-9]* errors"; then echo "FAIL: no script errors"; bad=1; else echo "PASS: no script errors"; fi
+[ -z "$bad" ] || echo "$out"

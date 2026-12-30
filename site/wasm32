@@ -1,0 +1,4 @@
+# The stack grows down; gnulib cannot run its test, and does not know the CPU.
+ac_cv_c_stack_direction=${ac_cv_c_stack_direction=-1}
+sv_cv_stack_direction=-1
+sv_cv_stack_direction_msg=${sv_cv_stack_direction_msg='grows down'}

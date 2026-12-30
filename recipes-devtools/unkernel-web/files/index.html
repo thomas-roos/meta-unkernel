@@ -28,7 +28,7 @@
 <body>
 <header>
   <b>core-image-minimal</b>, built by <a href="https://github.com/thomas-roos/meta-unkernel">meta-unkernel</a>
-  with <code>MACHINE = "unkernel"</code>, booting on <a href="https://unkernel.dev">unkernel</a>
+  with <code>MACHINE = "@MACHINE@"</code>, booting on <a href="https://unkernel.dev">unkernel</a>
   (Linux compiled to WebAssembly). Everything runs in this tab. <span id="status"></span> <span id="netStatus"></span>
 </header>
 <form id="opts">
@@ -50,26 +50,41 @@
   <button type="submit"><b>Boot</b></button>
   <button type="button" id="rebootBtn" disabled title="Boot again with these options, keeping the disk">Reboot</button>
   <button type="button" id="resetBtn" title="Boot from an empty disk: the changes kept in this browser are lost">Reset</button>
+  <span id="dev" hidden>
+    <button type="button" id="editorBtn" title="VS Code in a new tab, on the files and terminals of the guest">VS Code</button>
+    <button type="button" id="bootBtn" title="Boot an image that was built in the guest, in a new tab">Boot the image</button>
+    <input type="text" name="built" size="26" title="An erofs or ext4 image in the guest"
+      value="/home/user/yocto/image.erofs">
+  </span>
 </form>
 <canvas id="screen" tabindex="0" hidden></canvas>
 <div id="term"></div>
 <script type="module">
-import { BTN_LEFT, createKernel, domButtonToLinux, domCodeToLinux, resetDataDisk } from "./unkernel/web.mjs";
+import { BTN_LEFT, createKernel, domButtonToLinux, domCodeToLinux, readGuestFile, resetDataDisk, serveWasiPrograms, writeGuestFile } from "./unkernel/web.mjs";
 const { Terminal } = window, { FitAddon } = window.FitAddon;
 const params = new URLSearchParams(location.search);
 // The image: ?image=<url>; else the one image.txt names (scripts/publish-pages.sh
 // publishes it under a name with its content hash), read whole, so GitHub Pages'
 // edge nodes disagreeing on ETags does not matter; else the deploy directory's link.
-const published = params.get("image") ? "" : await fetch("image.txt", { cache: "no-cache" })
-  .then((r) => r.ok ? r.text() : "", () => "").then((t) => t.trim());
-const image = params.get("image") || published || "core-image-minimal-unkernel.rootfs.erofs";
+// Several lines there are the image's parts, each but the last of PART bytes: GitHub takes no file over 100 MB.
+const PART = 64 * 2 ** 20;
+const names = (list) => params.get("image") ? [] : fetch(list, { cache: "no-cache" })
+  .then((r) => r.ok ? r.text() : "", () => "").then((t) => t.split("\n").filter(Boolean));
+const published = await names("image.txt");
+// The same for a disk that comes with the image, as ?more=.
+const more = published.length && !params.get("more") ? await names("disk.txt") : [];
+const inParts = (l) => ({ kind: "http", parts: l.map((p) => new URL(p, location.href).href), partSize: PART, ignoreValidator: true });
+const image = params.get("image") || published[0] || "core-image-minimal-@MACHINE@.rootfs.erofs";
 const status = document.getElementById("status"), form = document.getElementById("opts");
 // The header and title name the image (core-image-minimal, unkernel-image-demo, ...).
-document.querySelector("header b").textContent = image.split("/").pop().replace(/-unkernel\.rootfs.*$/, "");
+document.querySelector("header b").textContent = (params.get("title") || image).split("/").pop().replace(/-unkernel(-wasm32)?\.rootfs.*$/, "");
 document.title = `meta-unkernel: ${document.querySelector("header b").textContent} in your browser`;
 
 // Options, preset from the URL: ?cpus=N, ?persist=0, ?reset=1, ?display=WxH|window|0, ?gpu=0,
 // ?wisp=<url> (?net=0: none);
+// ?mem=<MiB>: the guest's memory (2048; at most 4095);
+// ?disk=<GiB>: a larger disk than 4 GiB, in the browser's private file system, which is faster too;
+// ?more=<url>: another disk, read-only (scripts/yocto-cache.sh makes one);
 // ?boot=1 boots at once (Reboot and Reset use it).
 // CPUs: all host threads (the kernel's NR_CPUS caps at 16) when the page is
 // cross-origin isolated, else one. More than one runs the kernel in a worker
@@ -182,6 +197,53 @@ function dirFs(root, readOnly) {
   });
 }
 
+// VS Code (vscode/, from unkernel-web-vscode): its extension asks this page for
+// the guest's files and terminals. See vscode/guest/extension.js for the messages.
+function serveEditor(vm, name) {
+  const channel = new BroadcastChannel("meta-unkernel:" + name), terms = new Map();
+  const STAT = "%f %s %Y %n";
+  const parse = (line) => {
+    const [mode, size, mtime, ...rest] = line.split(" ");
+    return { mode: parseInt(mode, 16), size: +size, mtime: mtime * 1000, name: rest.join(" ") };
+  };
+  // Paths are arguments, so nothing in them is for the shell.
+  const run = async (script, ...args) => {
+    const r = await vm.exec("sh", ["-c", script, "sh", ...args]);
+    if (r.exitCode === 0) return r.stdout;
+    const text = r.stderr.trim() || `exit code ${r.exitCode}`;
+    throw Object.assign(new Error(text), { code: /No such file/.test(text) ? "ENOENT" : /exists/.test(text) ? "EEXIST"
+      : /denied|not permitted|Read-only/.test(text) ? "EACCES" : undefined });
+  };
+  const ops = {
+    stat: async (path) => parse(await run('stat -L -c "$1" -- "$2"', STAT, path)),
+    // A link that leads nowhere has no line of its own, and what is no match stays as the pattern: neither is an error.
+    list: async (path) => (await run('cd -- "$2" && { stat -L -c "$1" -- .[!.]* ..?* * 2>/dev/null; true; }', STAT, path))
+      .split("\n").filter(Boolean).map(parse),
+    read: (path) => readGuestFile(vm, path),
+    write: (path, bytes) => writeGuestFile(vm, path, bytes),
+    mkdir: (path) => run('mkdir -- "$1"', path),
+    remove: (path, recursive) => run(recursive ? 'rm -r -- "$1"' : 'if [ -d "$1" ] && [ ! -L "$1" ]; then rmdir -- "$1"; else rm -- "$1"; fi', path),
+    move: (from, to) => run('mv -f -- "$1" "$2"', from, to),
+    async spawn(from, term, cwd, cols, rows) {
+      const pty = await vm.spawn(undefined, undefined, { cols, rows, cwd });
+      terms.set(term, pty);
+      const send = (m) => channel.postMessage({ to: from, term, ...m });
+      pty.output.pipeTo(new WritableStream({ write: (data) => send({ data }) })).catch(() => {})
+        .then(() => pty.ended).then((e) => send({ exit: e?.code ?? 0 }), () => send({ exit: 1 })).then(() => terms.delete(term));
+    },
+    input: (term, data) => terms.get(term)?.write(data),
+    resize: (term, cols, rows) => terms.get(term)?.resize(cols, rows),
+    close: (term) => { terms.get(term)?.close(); },
+  };
+  channel.onmessage = async ({ data: { from, id, op, args } }) => {
+    if (id === undefined || !Object.hasOwn(ops, op)) return;
+    try {
+      const result = await (op === "spawn" ? ops.spawn(from, ...args) : ops[op](...args));
+      channel.postMessage({ to: from, id, result: op === "read" || op === "stat" || op === "list" ? result : undefined });
+    } catch (e) { channel.postMessage({ to: from, id, error: e.message, code: e.code }); }
+  };
+}
+
 async function boot() {
   const cpus = Math.max(1, Math.min(16, Number(form.cpus.value) || 1));
   const term = new Terminal({ convertEol: false, fontSize: 14, theme: { background: "#0b1020" } });
@@ -218,20 +280,22 @@ async function boot() {
   const url = new URL(image, location.href).href;
   const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(location.pathname + url)));
   const name = "meta-unkernel-" + [...hash.slice(0, 6)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const size = (Number(params.get("disk")) || 0) * 2 ** 30, backend = size ? "opfs" : "idb";
   const persist = form.persist.checked &&
     await new Promise((owned) => navigator.locks.request(name, { ifAvailable: true },
       (lock) => { owned(!!lock); return lock && new Promise(() => {}); }));
   if (persist) {
-    const last = localStorage.getItem("meta-unkernel-disk");
+    // A disk of a chosen size holds work: only Reset deletes it.
+    const last = size ? null : localStorage.getItem("meta-unkernel-disk");
     // The SDK keeps a disk in the database "kwdisk:<name>-v1" (dataDiskStore()).
     if (last && last !== name) indexedDB.deleteDatabase(`kwdisk:${last}-v1`);
-    localStorage.setItem("meta-unkernel-disk", name);
-    if (form.reset.checked) await resetDataDisk({ name });
+    if (!size) localStorage.setItem("meta-unkernel-disk", name);
+    if (form.reset.checked) await resetDataDisk({ name, backend });
     form.reset.checked = false;  // Reboot keeps the disk
     // Without it the browser may drop the disk when storage runs low.
     await navigator.storage?.persist?.();
   }
-  const data = { kind: "data", template: "bundled", name, ...(persist ? {} : { mode: "snapshot" }) };
+  const data = { kind: "data", template: "bundled", name, ...(persist ? { backend, ...(size ? { size } : {}) } : { mode: "snapshot" }) };
   const mounts = folder ? { [form.mnt.value || "/mnt/host"]: { fs: dirFs(folder, form.ro.checked), readOnly: form.ro.checked } } : undefined;
   // The display (/dev/fb0) and its keyboard and pointer: a canvas above the
   // terminal while a program has it open (try: glimmer, in unkernel-image-demo).
@@ -244,7 +308,7 @@ async function boot() {
       : { width: +form.display.value.split("x")[0], height: +form.display.value.split("x")[1] },
     onDisplay: (mode) => {
       screen.hidden = !mode;
-      if (mode) { screen.width = mode.width; screen.height = mode.height; screen.focus(); } else term.focus();
+      if (mode) { screen.width = mode.width; screen.height = mode.height; screen.focus(); } else { document.exitPointerLock(); term.focus(); }
       fit.fit();
     },
     // A published image's name pins its build, so its ranges need only match
@@ -252,10 +316,17 @@ async function boot() {
     // GL: a virtio-gpu (/dev/dri/card0) whose 3D renders on this page's WebGL2
     // (try: gzdoom, with the gzdoom fragment). virgl.wasm loads on first use.
     ...(form.gpu.checked ? { gl: true, gpu: true } : {}),
-    distro: published ? { kind: "http", url, ignoreValidator: true } : image,
-    disks: [data],
+    distro: published.length > 1 ? inParts(published)
+      : published.length ? { kind: "http", url, ignoreValidator: true } : image,
+    disks: [data, ...(params.get("more") ? [{ kind: "http", url: new URL(params.get("more"), location.href).href, readOnly: true }] : []),
+      ...(more.length ? [{ ...inParts(more), readOnly: true }] : [])],
+    shm: true, // system calls of wasm programs through shared memory
+    // The kernel does the system calls of wasm programs itself, and looks 20 us for the next one before it sleeps.
+    // ?wasmcalls=0: through the helper kwwasi, as before.
+    wasmPrograms: params.get("wasmcalls") === "0" ? false : { spinUs: 20 },
     cpus,
-    ...(cpus > 1 ? { worker: true } : {}),
+    ...(params.get("mem") ? { memoryMiB: Number(params.get("mem")) } : {}),
+    ...(cpus > 1 || size ? { worker: true } : {}), // opfs works in a worker only
     ...(net ? { net } : {}),
     ...(mounts ? { mounts } : {}),
     consoleSize: { cols: term.cols, rows: term.rows },
@@ -269,10 +340,27 @@ async function boot() {
       }
     },
   });
+  // Run the guest's wasm32-wasi programs on this browser's engine (try: wasi-hello).
+  serveWasiPrograms(vm.vsock, { shm: vm.shm });
   status.textContent = `Booting on ${cpus} CPU${cpus > 1 ? "s" : ""}` +
     (persist ? ", changes kept in this browser" : ", changes in memory only") +
     (folder ? `, ${folder.name} at ${form.mnt.value}` : "") + "...";
   term.onData((d) => vm.write(d));
+  if (await fetch("vscode/index.html", { method: "HEAD" }).then((r) => r.ok, () => false)) {
+    const channel = crypto.randomUUID();
+    serveEditor(vm, channel);
+    document.getElementById("dev").hidden = false;
+    document.getElementById("editorBtn").onclick = () => open(`vscode/index.html?${new URLSearchParams({ vm: channel })}`);
+    document.getElementById("bootBtn").onclick = async () => {
+      const said = status.textContent;
+      try {
+        status.textContent = "Reading the image...";
+        const blob = URL.createObjectURL(new Blob([await readGuestFile(vm, form.built.value)]));
+        open(`?${new URLSearchParams({ image: blob, title: form.built.value, persist: "0", net: "0", cpus: "2", boot: "1" })}`);
+        status.textContent = said;
+      } catch (e) { status.textContent = `No image: ${e.message}`; }
+    };
+  }
   const draw = () => {
     // A GL client's scanout (virtio-gpu) comes from the renderer's texture and
     // shows the canvas at its size; else /dev/fb0's pixels.
@@ -292,12 +380,24 @@ async function boot() {
   };
   screen.onkeydown = key(true);
   screen.onkeyup = key(false);
-  // ponytail: the absolute pointer (tablet) only; add the relative mouse
-  // (pointer lock) when a demo needs it.
-  screen.onpointermove = (e) => vm.evdev.moveTo(e.offsetX / screen.clientWidth, e.offsetY / screen.clientHeight);
-  const button = (down) => (e) => { screen.focus(); vm.evdev.tabletButton(domButtonToLinux(e.button) ?? BTN_LEFT, down); };
-  screen.onpointerdown = button(true);
-  screen.onpointerup = button(false);
+  // A desktop reads the absolute pointer (tablet). A program that opens only the
+  // relative mouse is a game (try: doom): a click captures the pointer, Esc frees it.
+  const game = () => vm.evdev.mouseOpen && !vm.evdev.tabletOpen;
+  screen.onpointermove = (e) => {
+    if (!game()) vm.evdev.moveTo(e.offsetX / screen.clientWidth, e.offsetY / screen.clientHeight);
+    else if (document.pointerLockElement === screen) vm.evdev.move(e.movementX, e.movementY);
+  };
+  const button = (down) => (e) => {
+    const code = domButtonToLinux(e.button) ?? BTN_LEFT;
+    screen.focus();
+    if (!game()) vm.evdev.tabletButton(code, down);
+    else if (document.pointerLockElement === screen) vm.evdev.button(code, down);
+    else if (down) screen.requestPointerLock()?.catch?.(() => {});
+  };
+  // Not pointerdown: it comes only for the first of several buttons.
+  screen.onmousedown = button(true);
+  screen.onmouseup = button(false);
+  screen.oncontextmenu = (e) => e.preventDefault();
   addEventListener("resize", () => { fit.fit(); vm.resize(term.cols, term.rows); });
   vm.exited.then(({ kind }) => { status.textContent = `The machine stopped (${kind}). Reload to boot again.`; });
   term.focus();

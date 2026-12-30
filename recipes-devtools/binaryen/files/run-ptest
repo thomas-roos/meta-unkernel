@@ -1,0 +1,15 @@
+#!/bin/sh
+# Upstream's suites that need no compiler, JavaScript engine or lit.
+cd "$(dirname "$0")" || exit 1
+bin=$(dirname "$(command -v wasm-opt)")
+rc=0
+for suite in version wasm-dis crash dylink ctor-eval wasm-metadce wasm-reduce; do
+	if python3 check.py --binaryen-bin "$bin" --binaryen-root . "$suite" > "$suite.log" 2>&1; then
+		echo "PASS: $suite"
+	else
+		echo "FAIL: $suite"
+		tail -n 20 "$suite.log"
+		rc=1
+	fi
+done
+exit $rc
