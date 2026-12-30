@@ -121,7 +121,7 @@ form.onsubmit = (e) => {
   e.preventDefault();
   form.querySelector("button[type=submit]").disabled = true;
   document.getElementById("rebootBtn").disabled = false;
-  boot();
+  boot().catch((e) => { status.textContent = `Not started: ${e.message}`; throw e; });
 };
 document.getElementById("rebootBtn").onclick = () => again(false);
 document.getElementById("resetBtn").onclick = () => again(true);
