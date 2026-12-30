@@ -10,4 +10,6 @@ UNKERNEL_SRC = "${UNPACKDIR}/unkernel"
 # For a user space in WebAssembly (DISTRO unkernel-wasm): the guest's part, and
 # the host's (the web page's).
 FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
-SRC_URI += "file://0001-kwprog-wip.patch;patchdir=${UNKERNEL_SRC}"
+SRC_URI += "file://0001-kwprog-wip.patch;patchdir=${UNKERNEL_SRC} \
+            file://0003-kwprog-keep-more-workers-and-compiled-modules.patch;patchdir=${UNKERNEL_SRC} \
+            "
