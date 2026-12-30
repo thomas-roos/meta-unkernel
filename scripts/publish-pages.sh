@@ -5,6 +5,7 @@
 #   e.g. scripts/publish-pages.sh build/tmp/deploy/images/unkernel unkernel-image-demo
 # Each further image gets a page of its own in the directory <name>, which the first one links to.
 # PAGES_DISK: a disk for the last of them, as scripts/yocto-cache.sh makes one.
+# PAGES_LINKS: HTML for the end of the first page's header, for examples that are elsewhere.
 # PAGES_REMOTE: the repository to push to (default: this layer's origin).
 set -euo pipefail
 layer=$(cd "$(dirname "$0")/.." && pwd)
@@ -43,6 +44,10 @@ while [ $# -ge 3 ]; do
     sed -i "s|^</header>|  Another example: <a href=\"$3/\">$3</a>.\n&|" "$tmp/index.html"
     shift 3
 done
+if [ -n "${PAGES_LINKS:-}" ]; then
+    awk '/^<\/header>/ { print "  " ENVIRON["PAGES_LINKS"] } 1' "$tmp/index.html" > "$tmp/new"
+    mv "$tmp/new" "$tmp/index.html"
+fi
 if [ -n "${PAGES_DISK:-}" ]; then
     put "$PAGES_DISK" "$last" "disk-$(sha256sum -b "$PAGES_DISK" | cut -c1-12).erofs" disk.txt
 fi
