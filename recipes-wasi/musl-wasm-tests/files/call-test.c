@@ -28,6 +28,7 @@
 #include <sys/wait.h>
 #include <sys/xattr.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 static volatile int handled;
@@ -463,6 +464,59 @@ static void sizes(void)
 	close(fd);
 }
 
+// More than one call to the host carries.
+static void messages(void)
+{
+	struct iovec v[2] = { { big, sizeof(big) }, { big, sizeof(big) } };
+	struct msghdr m = { .msg_iov = v, .msg_iovlen = 2 };
+	size_t sent = 0, got = 0, all = 2 * sizeof(big);
+	int fd[2];
+	ssize_t n;
+	pid_t pid;
+
+	socketpair(AF_UNIX, SOCK_STREAM, 0, fd);
+	pid = fork();
+	if (!pid) {
+		close(fd[0]);
+		while ((n = recvmsg(fd[1], &m, 0)) > 0)
+			got += n;
+		_exit(n || got != all || m.msg_iov != v || m.msg_iovlen != 2);
+	}
+	close(fd[1]);
+	while (sent < all) {
+		size_t left = all - sent;
+
+		v[0].iov_len = left > sizeof(big) ? left - sizeof(big) : 0;
+		v[1].iov_len = left - v[0].iov_len;
+		n = sendmsg(fd[0], &m, 0);
+		if (n <= 0)
+			break;
+		sent += n;
+	}
+	close(fd[0]);
+	n = end_of(pid);
+	check("sendmsg() and recvmsg() of 2 MiB", sent == all && !n);
+}
+
+// The kernel's task sleeps while the program computes.
+static void cpu_time(void)
+{
+	struct timespec a, b;
+	clock_t c = clock();
+
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	do
+		clock_gettime(CLOCK_MONOTONIC, &b);
+	while ((b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000 < 500);
+	getppid();
+	c = (clock() - c) / (CLOCKS_PER_SEC / 1000);
+	printf("# %ld of 500 ms\n", (long)c);
+	check("computing counts as CPU time, once", c > 100 && c < 750);
+	c = clock();
+	usleep(300000);
+	check("sleeping does not count as CPU time", (clock() - c) / (CLOCKS_PER_SEC / 1000) < 100);
+}
+
 int main(void)
 {
 	void (*volatile first)(int) = handler;
@@ -480,6 +534,8 @@ int main(void)
 	processes();
 	more_calls();
 	sizes();
+	messages();
+	cpu_time();
 	check("system()", WEXITSTATUS(system("exit 5")) == 5);
 	pid = fork();
 	if (!pid)

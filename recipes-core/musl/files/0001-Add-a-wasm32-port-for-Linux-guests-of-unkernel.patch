@@ -48,7 +48,7 @@ Signed-off-by: Thomas Roos <thomas@roosesweb.de>
  src/env/wasm32/__main_argc_argv.c      |    8 +
  src/env/wasm32/__set_thread_area.c     |    7 +
  src/internal/wasm32/posix-proc.h       |  154 ++++
- src/internal/wasm32/syscall.c          | 1207 ++++++++++++++++++++++++++++++++
+ src/internal/wasm32/syscall.c          | 1241 ++++++++++++++++++++++++++++++++
  src/internal/wasm32/unkernel-linux.h   |  100 +++
  src/internal/wasm32/wasm.h             |   66 ++
  src/linux/wasm32/setgroups.c           |    9 +
@@ -71,7 +71,7 @@ Signed-off-by: Thomas Roos <thomas@roosesweb.de>
  src/thread/wasm32/pthread_cancel.c     |   55 ++
  src/thread/wasm32/pthread_getattr_np.c |   15 +
  src/unistd/wasm32/setxid.c             |   91 +++
- 48 files changed, 3375 insertions(+)
+ 48 files changed, 3409 insertions(+)
 
 diff --git a/arch/wasm32/atomic_arch.h b/arch/wasm32/atomic_arch.h
 new file mode 100644
@@ -1218,7 +1218,7 @@ new file mode 100644
 index 0000000..17fab04
 --- /dev/null
 +++ b/src/internal/wasm32/syscall.c
-@@ -0,0 +1,1207 @@
+@@ -0,0 +1,1241 @@
 +/*
 + * Linux's system calls for a WebAssembly program: those that wait for data
 + * (read, write) are WASI's, the others go to the guest's kernel through
@@ -1411,6 +1411,7 @@ index 0000000..17fab04
 +	{ SYS_getrusage, 2, { { I }, { OUT, 0, 144 } } },
 +	{ SYS_utimensat_time64, 4, { { I }, { S }, { IN, 0, 32 }, { I } } },
 +	{ SYS_clock_settime64, 2, { { I }, { IN, 0, 16 } } },
++	{ SYS_clock_gettime64, 2, { { I }, { OUT, 0, 16 } } },
 +	{ SYS_timerfd_settime64, 4, { { I }, { I }, { IN, 0, 32 }, { OUT, 0, 32 } } },
 +	{ SYS_timerfd_gettime64, 2, { { I }, { OUT, 0, 32 } } },
 +	{ NR_ppoll, 5, { { INOUTN, 1, 8 }, { I }, { IN, 0, 16 }, { I }, { I } } },
@@ -1440,6 +1441,7 @@ index 0000000..17fab04
 +	switch (nr) {
 +	case SYS_utimensat_time64: nr = 88; break;
 +	case SYS_clock_settime64: nr = 112; break;
++	case SYS_clock_gettime64: nr = 113; break;
 +	case SYS_timer_gettime64: nr = 108; break;
 +	case SYS_timer_settime64: nr = 110; break;
 +	case SYS_timerfd_settime64: nr = 86; break;
@@ -2025,6 +2027,37 @@ index 0000000..17fab04
 +			ul_call(SYS_fcntl64, ul_imm(i), ul_imm(F_SETFD), ul_imm(FD_CLOEXEC));
 +}
 +
++/*
++ * A message is one call, whose data, name and control have to fit the 256 KiB
++ * window: take the start of it. That is a short write or read, as of a full socket.
++ */
++static long do_part(int out, int fd, struct msghdr *m, int flags)
++{
++	size_t room = 240u << 10, size = 0;
++	int n = 0;
++
++	if ((unsigned)m->msg_iovlen <= IOV_MAX)
++		while (n < m->msg_iovlen && size <= room) size += m->msg_iov[n++].iov_len;
++	if (size <= room) return do_msg(out, fd, m, flags);
++
++	struct iovec all[n], *was = m->msg_iov;
++	int len = m->msg_iovlen;
++	long r;
++
++	memcpy(all, was, sizeof(all));
++	all[n - 1].iov_len -= size - room;
++	struct msghdr part = *m;
++	part.msg_iov = all;
++	part.msg_iovlen = n;
++	r = do_msg(out, fd, &part, flags);
++	if (!out) {
++		*m = part;
++		m->msg_iov = was;
++		m->msg_iovlen = len;
++	}
++	return r;
++}
++
 +/* Calls that wait for a socket. */
 +/* What one call carries: more is an E2BIG, and all of a buffer is copied, used or not. */
 +#define MOST (128u << 10)
@@ -2040,7 +2073,7 @@ index 0000000..17fab04
 +		} else if (nr == SYS_accept4) {
 +			r = with_len(nr, 3, a, b, c, d, 0);
 +		} else if (nr == SYS_sendmsg || nr == SYS_recvmsg) {
-+			r = do_msg(nr == SYS_sendmsg, a, P(b), c);
++			r = do_part(nr == SYS_sendmsg, a, P(b), c);
 +		} else {
 +			r = linux(nr, a, b, c, d, e, f);
 +		}
@@ -2160,6 +2193,8 @@ index 0000000..17fab04
 +		return 0;
 +
 +	case SYS_clock_gettime64: {
++		/* CPU time: the host only knows how long the worker is there. kwwasi (one CPU) does not pass this on. */
++		if ((a == CLOCK_PROCESS_CPUTIME_ID || a == CLOCK_THREAD_CPUTIME_ID) && (r = LINUX(nr, a, b)) != -ENOSYS) return r;
 +		uint64_t t = now(a == CLOCK_REALTIME || a == CLOCK_REALTIME_COARSE ? 0 : a == CLOCK_PROCESS_CPUTIME_ID || a == CLOCK_THREAD_CPUTIME_ID ? a : 1);
 +		((long long *)P(b))[0] = t / 1000000000;
 +		((long long *)P(b))[1] = t % 1000000000;
@@ -2327,7 +2362,6 @@ index 0000000..17fab04
 +	case SYS_execve: return do_execve(P(a), P(b), P(c));
 +	case SYS_wait4: return do_wait4(a, P(b), c, P(d));
 +
-+	/* shortcut: sendmsg() and recvmsg() of much more than MOST fail, until a program does that. */
 +	case SYS_sendto:
 +		for (size_t sent = 0;;) {
 +			size_t n = c - sent < MOST ? c - sent : MOST;
