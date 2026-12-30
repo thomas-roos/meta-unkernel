@@ -80,5 +80,7 @@ exports.activate = (context) => {
   };
   context.subscriptions.push(
     vscode.window.registerTerminalProfileProvider("guest.shell", { provideTerminalProfile: () => new vscode.TerminalProfile(shell()) }),
+    // VS Code's own command makes one, but leaves the panel closed.
+    vscode.window.onDidOpenTerminal((t) => t.show()),
     vscode.commands.registerCommand("guest.terminal", () => vscode.window.createTerminal(shell()).show()));
 };
