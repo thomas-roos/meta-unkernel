@@ -64,10 +64,29 @@ case $mode in
 compile) exec "${cmd[@]}" "${args[@]}" ;;
 relocatable) exec "${cmd[@]}" "${args[@]}" -nostdlib --ld-path="$native/wasm-ld" ;;
 archive)
-	# Sources among the arguments are rare here: a library is linked from objects.
 	rm -f "$out"
 	t=$(mktemp -d) || exit 1
 	trap 'rm -rf "$t"' EXIT
+	# Sources among the arguments: compile them first, each with all the options.
+	flags=() sources=() prev=
+	for a in "${args[@]}"; do
+		case $prev in
+		-o) prev=; continue ;;
+		-include | -imacros | -isystem | -idirafter | -iquote | -I | -D | -U | -MF | -MT | -MQ | -x | -Xclang) flags+=("$a"); prev=; continue ;;
+		esac
+		prev=$a
+		case $a in
+		-o | *.o | *.lo | *.a | *.so | *.so.*) ;;
+		-*) flags+=("$a") ;;
+		*.[cSs] | *.cc | *.cpp | *.cxx) sources+=("$a") ;;
+		*) flags+=("$a") ;;
+		esac
+	done
+	for a in "${sources[@]}"; do
+		o=${a##*/}; o=$t/${#objects[@]}-${o%.*}.o
+		"${cmd[@]}" "${flags[@]}" -c "$a" -o "$o" || exit 1
+		objects+=("$o")
+	done
 	# What ELF has as DT_NEEDED: the libraries that a program with this one needs too. See add().
 	needed=
 	for a in "${args[@]}"; do
