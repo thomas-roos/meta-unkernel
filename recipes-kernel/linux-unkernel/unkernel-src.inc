@@ -2,7 +2,7 @@
 # guest base and the browser SDK. linux-unkernel and unkernel-web build from
 # the same commit: the kernel and the SDK must share KW_ABI_VERSION
 # (include/kw_emu.h).
-UNKERNEL_SRCREV = "8f736d0607e0cff7534249e721005bab3d466ccf"
+UNKERNEL_SRCREV = "6656134b9603cf751c86b6a0600d6df9b8149af8"
 SRC_URI += "git://github.com/pithings/unkernel;protocol=https;branch=kwprog;name=unkernel;destsuffix=unkernel"
 SRCREV_unkernel = "${UNKERNEL_SRCREV}"
 UNKERNEL_SRC = "${UNPACKDIR}/unkernel"
