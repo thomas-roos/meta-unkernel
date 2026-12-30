@@ -54,7 +54,7 @@
     <button type="button" id="editorBtn" title="VS Code in a new tab, on the files and terminals of the guest">VS Code</button>
     <button type="button" id="bootBtn" title="Boot an image that was built in the guest, in a new tab">Boot the image</button>
     <input type="text" name="built" size="26" title="An erofs or ext4 image in the guest"
-      value="/home/user/yocto/build/tmp/deploy/images/unkernel/core-image-minimal-unkernel.rootfs.erofs">
+      value="/home/user/yocto/image.erofs">
   </span>
 </form>
 <canvas id="screen" tabindex="0" hidden></canvas>
@@ -68,8 +68,12 @@ const params = new URLSearchParams(location.search);
 // edge nodes disagreeing on ETags does not matter; else the deploy directory's link.
 // Several lines there are the image's parts, each but the last of PART bytes: GitHub takes no file over 100 MB.
 const PART = 64 * 2 ** 20;
-const published = params.get("image") ? [] : await fetch("image.txt", { cache: "no-cache" })
+const names = (list) => params.get("image") ? [] : fetch(list, { cache: "no-cache" })
   .then((r) => r.ok ? r.text() : "", () => "").then((t) => t.split("\n").filter(Boolean));
+const published = await names("image.txt");
+// The same for a disk that comes with the image, as ?more=.
+const more = published.length && !params.get("more") ? await names("disk.txt") : [];
+const inParts = (l) => ({ kind: "http", parts: l.map((p) => new URL(p, location.href).href), partSize: PART, ignoreValidator: true });
 const image = params.get("image") || published[0] || "core-image-minimal-@MACHINE@.rootfs.erofs";
 const status = document.getElementById("status"), form = document.getElementById("opts");
 // The header and title name the image (core-image-minimal, unkernel-image-demo, ...).
@@ -312,9 +316,10 @@ async function boot() {
     // GL: a virtio-gpu (/dev/dri/card0) whose 3D renders on this page's WebGL2
     // (try: gzdoom, with the gzdoom fragment). virgl.wasm loads on first use.
     ...(form.gpu.checked ? { gl: true, gpu: true } : {}),
-    distro: published.length > 1 ? { kind: "http", parts: published.map((p) => new URL(p, location.href).href), partSize: PART, ignoreValidator: true }
+    distro: published.length > 1 ? inParts(published)
       : published.length ? { kind: "http", url, ignoreValidator: true } : image,
-    disks: [data, ...(params.get("more") ? [{ kind: "http", url: new URL(params.get("more"), location.href).href, readOnly: true }] : [])],
+    disks: [data, ...(params.get("more") ? [{ kind: "http", url: new URL(params.get("more"), location.href).href, readOnly: true }] : []),
+      ...(more.length ? [{ ...inParts(more), readOnly: true }] : [])],
     shm: true, // system calls of wasm programs through shared memory
     // The kernel does the system calls of wasm programs itself, and looks 20 us for the next one before it sleeps.
     // ?wasmcalls=0: through the helper kwwasi, as before.

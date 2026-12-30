@@ -1,6 +1,6 @@
 #!/bin/sh
 # yocto-build [bitbake's arguments]: builds an image of the Yocto LTS release in this guest,
-# core-image-minimal unless the arguments name another target. With the disk that
+# core-image-minimal unless the arguments or the disk name another target. With the disk that
 # scripts/yocto-cache.sh makes it needs no network: the layers, the results of the Yocto Project's
 # mirror and the sources are on it.
 set -e
@@ -33,7 +33,7 @@ LCONF_VERSION = "7"
 # The machine unkernel, as the layer meta-unkernel has it.
 BBPATH = "\${TOPDIR}:/usr/share/yocto-dev"
 BBFILES = "/usr/share/yocto-dev/recipes-core/*/*.bb"
-BBLAYERS = "$layers/openembedded-core/meta $layers/meta-yocto/meta-poky"
+BBLAYERS = "$layers/openembedded-core/meta $layers/meta-yocto/meta-poky $layers/openembedded-core/meta-skeleton"
 CONF
     cat > build/conf/local.conf <<CONF
 MACHINE = "${MACHINE:-unkernel}"
@@ -42,6 +42,9 @@ CONF_VERSION = "2"
 BB_SIGNATURE_HANDLER = "OEEquivHash"
 BB_HASHSERVE = "auto"
 INHERIT += "rm_work"
+# "yocto-build hello", the smallest: one C file, which the layer has. Its program stays, to run it.
+PREFERRED_VERSION_hello = "1.0"
+RM_WORK_EXCLUDE = "hello"
 # This image is no distribution that the Yocto Project tests on.
 SANITY_TESTED_DISTROS:forcevariable = ""
 # The page that boots it is there already.
@@ -62,6 +65,8 @@ SOURCE_MIRROR_URL = "file://$cache/downloads"
 CONF
         mkdir -p build/cache
         cp $cache/hashserv.db build/cache/
+        # What the disk's target was built with.
+        [ ! -e $cache/local.conf ] || cat $cache/local.conf >> build/conf/local.conf
     fi
 fi
 export BITBAKEDIR="$layers/bitbake"
@@ -71,10 +76,14 @@ if [ -d /usr/lib/yocto-dev/bin ] && [ "$YOCTO_PYTHON" != native ]; then
 fi
 # The layers may be on a read-only disk.
 export PYTHONPYCACHEPREFIX="$dir/pycache"
-targets=${*:-core-image-minimal}
+targets=${*:-$(cat $cache/target 2>/dev/null || echo core-image-minimal)}
 # Without bash it looks for itself in the current directory.
 cd "$layers/openembedded-core"
 set -- "$dir/build"
 . ./oe-init-build-env > /dev/null
 # shellcheck disable=SC2086 # several words
-exec bitbake $targets
+bitbake $targets
+# The newest image, for the page's button "Boot the image".
+# shellcheck disable=SC2012 # names that BitBake made
+image=$(ls -t "$dir"/build/tmp/deploy/images/*/*.rootfs.erofs 2>/dev/null | head -n 1)
+[ -z "$image" ] || ln -sfn "$image" "$dir/image.erofs"

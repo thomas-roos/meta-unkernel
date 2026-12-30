@@ -50,6 +50,11 @@ image is `unkernel-image-demo` from this configuration (65 MB).
 The configuration `wasm` builds `core-image-minimal` with its whole user space
 in WebAssembly. See [User space in WebAssembly](#user-space-in-webassembly).
 
+The configuration `yocto-dev` is an example of what fits in: an image that
+builds `core-image-minimal` itself, in the browser, with VS Code in the page. No
+other configuration needs or contains any of it. See
+[A Yocto build in the browser](#a-yocto-build-in-the-browser).
+
 The configuration `tiny` (`... bitbake-setup.conf.json tiny machine/unkernel`)
 is the other end: `bitbake unkernel-image-tiny` with `DISTRO =
 "unkernel-tiny"`. See [Tiny](#tiny).
@@ -207,7 +212,10 @@ no such limits).
 
 `scripts/publish-pages.sh tmp/deploy/images/unkernel` puts the page and the
 image on the `gh-pages` branch for GitHub Pages (`PAGES_REMOTE` sets the
-repository, default the layer's `origin`). The image gets its content hash
+repository, default the layer's `origin`). More examples follow as
+`<deploy dir> <image> <name>`, each in a directory of that name that the first
+page links to; an image over 64 MB is split, as GitHub takes no file over
+100 MB. The image gets its content hash
 in its name and `image.txt` names it; the page reads that, and checks the
 image's ranges by size only (GitHub Pages' edge nodes serve one file with
 ETags a second apart, unkernel#239).
@@ -381,6 +389,76 @@ flutter-gallery
 CLI has no GL. `weston-unkernel` adapts Weston's services to a kernel without
 virtual terminals; without its `SEATD_VTBOUND=0` for seatd, Weston ends with
 "no drm device found".
+
+## A Yocto build in the browser
+
+The example configuration `yocto-dev` builds `unkernel-image-yocto-dev`: an image with
+everything that builds `core-image-minimal` of the Yocto LTS release
+(6.0 wrynose), in the guest. Its user space is aarch64, because the Yocto
+Project's sstate mirror has native tools only for aarch64 and x86_64 build hosts.
+
+```sh
+bitbake unkernel-image-yocto-dev
+meta-unkernel/scripts/yocto-cache.sh ~/yocto-cache       # once, on this PC: the cache disk
+ln -s ~/yocto-cache/yocto-cache.erofs tmp/deploy/images/unkernel/
+python3 meta-unkernel/scripts/serve.py tmp/deploy/images/unkernel
+# http://127.0.0.1:8080/unkernel-web/?image=../unkernel-image-yocto-dev-unkernel.rootfs.erofs
+#   &cpus=8&mem=4095&disk=40&more=../yocto-cache.erofs&net=0
+```
+
+In the guest's terminal:
+
+```sh
+yocto-build           # core-image-minimal; or: yocto-build TARGET, yocto-build -c cleansstate TARGET
+tmux                  # and in a second pane: htop
+```
+
+- **The cache disk** (2 GB) holds the layers, the finished parts from the
+  mirror, the hash equivalence database and uninative, so the build needs no
+  network. Without the disk `yocto-build` fetches all of that; in the browser
+  this needs a relay (see [Network](#network)). It is too large for GitHub
+  Pages, which takes 1 GB for a whole site.
+- **A small image** for GitHub Pages: `yocto-cache.sh ~/small-cache unkernel-image-hello`
+  makes a disk of 0.6 GB for an image of 5 MB, with BusyBox and Hello World and
+  without poky's test packages. The script builds it on the PC first, because
+  the mirror has no such parts. With that disk `yocto-build` builds this image.
+  `PAGES_DISK=<the disk> scripts/publish-pages.sh ...` publishes it along with
+  the example's page, which attaches it by itself. The target `hello`, only the
+  package, needs 0.3 GB.
+- **BitBake runs on a Python in WebAssembly**, not on the aarch64 one that
+  unkernel has to translate. The multiconfig `unkernel-wasm32` builds it in the
+  same run; the recipe `yocto-dev-python` puts it in the image, with stand-ins
+  for what WebAssembly lacks (no memory shared between processes, no ctypes).
+  Under pseudo the image's own Python runs. `YOCTO_PYTHON=native yocto-build`
+  uses that one for everything. To leave the wasm one out of the image, and its
+  toolchain out of the build, drop the last two lines of the fragment
+  `unkernel/yocto-dev`.
+- **VS Code**: the button opens the workbench of code-server in a new tab. It
+  runs in the browser, not in the guest, and reaches the guest's files and
+  terminals through the page, which has to stay open. Changes made elsewhere
+  show after a refresh, there is no search across files, and extensions that
+  need Node.js do not work.
+- **Boot the image** reads the built image out of the guest and boots it in
+  another tab.
+- `?mem=` is in MiB, at most 4095. `?disk=` is in GiB, in the browser's private
+  file system; Reset deletes it. `?more=` is another disk, read-only.
+
+Measured on a Ryzen 9 9900X that was busy with other builds (2026-12-29 and
+2026-12-30), without a network:
+
+| | |
+|---|---|
+| Start BitBake and read 951 recipes, Python in WebAssembly | 37 s |
+| The same with the aarch64 Python | 512 s |
+| `core-image-minimal` from an empty disk, 8 CPUs, CLI | 10 min 27 s |
+| The package `hello` from an empty disk, 16 CPUs, Chrome | 6 min 20 s |
+| `unkernel-image-hello` from an empty disk, 16 CPUs, Chrome | 13 min 59 s |
+| Boot of that image in a second tab, 2 CPUs | 5.7 s |
+
+Only BitBake's Python is WebAssembly. The other programs of the image and of the
+build, the compiler included, are aarch64. For the package `hello` the compiler
+ran for about 2 s; most of the time went into the start and into unpacking 447
+finished parts.
 
 ## Tiny
 
