@@ -13,7 +13,9 @@ if ! mountpoint -q $cache && disk=$(sudo blkid -L yocto-cache); then
     sudo mount -o ro "$disk" $cache
 fi
 get() { # DIR BRANCH URI
-    [ -d "$1" ] || { rm -rf "$1.part"; git clone --depth 1 -b "$2" "$3" "$1.part" && mv "$1.part" "$1"; }
+    [ -d "$1" ] || { rm -rf "$1.part"; git clone --depth 1 -b "$2" "$3" "$1.part" && mv "$1.part" "$1" && return
+        echo "yocto-build needs the disk of scripts/yocto-cache.sh (?more= in the page's address) or a network." >&2
+        exit 1; }
 }
 if mountpoint -q $cache; then
     layers=$cache/layers

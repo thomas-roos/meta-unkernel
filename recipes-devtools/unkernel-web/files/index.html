@@ -66,9 +66,11 @@ const params = new URLSearchParams(location.search);
 // The image: ?image=<url>; else the one image.txt names (scripts/publish-pages.sh
 // publishes it under a name with its content hash), read whole, so GitHub Pages'
 // edge nodes disagreeing on ETags does not matter; else the deploy directory's link.
-const published = params.get("image") ? "" : await fetch("image.txt", { cache: "no-cache" })
-  .then((r) => r.ok ? r.text() : "", () => "").then((t) => t.trim());
-const image = params.get("image") || published || "core-image-minimal-@MACHINE@.rootfs.erofs";
+// Several lines there are the image's parts, each but the last of PART bytes: GitHub takes no file over 100 MB.
+const PART = 64 * 2 ** 20;
+const published = params.get("image") ? [] : await fetch("image.txt", { cache: "no-cache" })
+  .then((r) => r.ok ? r.text() : "", () => "").then((t) => t.split("\n").filter(Boolean));
+const image = params.get("image") || published[0] || "core-image-minimal-@MACHINE@.rootfs.erofs";
 const status = document.getElementById("status"), form = document.getElementById("opts");
 // The header and title name the image (core-image-minimal, unkernel-image-demo, ...).
 document.querySelector("header b").textContent = (params.get("title") || image).split("/").pop().replace(/-unkernel(-wasm32)?\.rootfs.*$/, "");
@@ -310,7 +312,8 @@ async function boot() {
     // GL: a virtio-gpu (/dev/dri/card0) whose 3D renders on this page's WebGL2
     // (try: gzdoom, with the gzdoom fragment). virgl.wasm loads on first use.
     ...(form.gpu.checked ? { gl: true, gpu: true } : {}),
-    distro: published ? { kind: "http", url, ignoreValidator: true } : image,
+    distro: published.length > 1 ? { kind: "http", parts: published.map((p) => new URL(p, location.href).href), partSize: PART, ignoreValidator: true }
+      : published.length ? { kind: "http", url, ignoreValidator: true } : image,
     disks: [data, ...(params.get("more") ? [{ kind: "http", url: new URL(params.get("more"), location.href).href, readOnly: true }] : [])],
     shm: true, // system calls of wasm programs through shared memory
     // The kernel does the system calls of wasm programs itself, and looks 20 us for the next one before it sleeps.
