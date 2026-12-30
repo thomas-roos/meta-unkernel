@@ -55,11 +55,12 @@ exports.activate = (context) => {
     },
   }, { isCaseSensitive: true }));
 
-  const shell = () => {
+  // `start`: a command to begin with.
+  const shell = (name = "Guest", start) => {
     const out = new vscode.EventEmitter(), end = new vscode.EventEmitter(), term = crypto.randomUUID();
     const utf8 = new TextDecoder();
     return {
-      name: "Guest",
+      name,
       pty: {
         onDidWrite: out.event,
         onDidClose: end.event,
@@ -70,6 +71,7 @@ exports.activate = (context) => {
             end.fire(m.exit);
           });
           call("spawn", term, vscode.workspace.workspaceFolders?.[0]?.uri.path, size?.columns ?? 80, size?.rows ?? 24)
+            .then(() => start && call("input", term, start + "\r"))
             .catch((e) => { out.fire(e.message + "\r\n"); end.fire(1); });
         },
         close() { terms.delete(term); call("close", term); },
@@ -83,4 +85,24 @@ exports.activate = (context) => {
     // VS Code's own command makes one, but leaves the panel closed.
     vscode.window.onDidOpenTerminal((t) => t.show()),
     vscode.commands.registerCommand("guest.terminal", () => vscode.window.createTerminal(shell()).show()));
+
+  // An image that builds images (yocto-dev): a button for it, and its example to begin with.
+  const guest = (path) => vscode.workspace.workspaceFolders?.[0]?.uri.with({ path });
+  let build;
+  context.subscriptions.push(
+    vscode.window.onDidCloseTerminal((t) => { if (t === build) build = undefined; }),
+    vscode.commands.registerCommand("guest.build", async () => {
+      await vscode.workspace.saveAll();
+      if (build) build.sendText("yocto-build");
+      else build = vscode.window.createTerminal(shell("yocto-build", "yocto-build"));
+      build.show();
+    }));
+  if (guest("/")) call("stat", "/usr/bin/yocto-build").then(async () => {
+    vscode.commands.executeCommand("setContext", "guest.builds", true);
+    const button = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 1000);
+    Object.assign(button, { text: "$(play) yocto-build", tooltip: "Save all and build the image in the terminal", command: "guest.build" });
+    button.show();
+    context.subscriptions.push(button);
+    if (!vscode.window.activeTextEditor) await vscode.window.showTextDocument(guest("/home/user/meta-hello/recipes-hello/hello/files/hello.c"));
+  }).catch(() => {}); // another image
 };

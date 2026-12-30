@@ -3,7 +3,7 @@ LICENSE = "MIT"
 
 inherit image
 
-# As core-image-minimal, but without udev and without what is only recommended. hello is meta-skeleton's.
+# As core-image-minimal, but without udev and without what is only recommended.
 IMAGE_INSTALL = "base-files base-passwd busybox hello initscripts kw-distro sysvinit"
 IMAGE_FEATURES = ""
 IMAGE_LINGUAS = ""

@@ -8,7 +8,7 @@ LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda
 # What this layer has for the machine unkernel. The LTS release takes only these from it.
 FILESEXTRAPATHS:prepend := "${THISDIR}/../../../..:"
 SRC_URI = "file://yocto-build \
-           file://unkernel-image-hello.bb \
+           file://meta-hello \
            file://conf/machine/unkernel.conf \
            file://conf/machine/include/unkernel.inc \
            file://classes/unkernel-image.bbclass \
@@ -22,7 +22,9 @@ do_install() {
     install -Dm 0755 ${S}/yocto-build ${D}${bindir}/yocto-build
     install -d ${D}${datadir}/yocto-dev
     cp -R --no-dereference --preserve=mode ${S}/conf ${S}/classes ${S}/recipes-core ${D}${datadir}/yocto-dev/
-    install -Dm 0644 -t ${D}${datadir}/yocto-dev/recipes-core/images ${S}/unkernel-image-hello.bb
+    # The user's home directory gets it from there.
+    install -d ${D}${sysconfdir}/skel
+    cp -R --no-dereference --preserve=mode ${S}/meta-hello ${D}${sysconfdir}/skel/
 }
 
 # What BitBake and OE-Core look for (HOSTTOOLS). packagegroup-self-hosted has much more, and

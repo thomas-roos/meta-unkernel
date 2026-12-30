@@ -27,13 +27,12 @@ get meta-yocto wrynose https://git.yoctoproject.org/meta-yocto
 mkdir -p "$work/unkernel/recipes-core"
 cp -R "$layer/conf" "$layer/classes" "$work/unkernel/"
 cp -R "$layer/recipes-core/kw-distro" "$work/unkernel/recipes-core/"
-install -Dm 0644 -t "$work/unkernel/recipes-core/images" \
-	"$layer/dynamic-recipes/meta-oe/recipes-core/yocto-dev/files/unkernel-image-hello.bb"
+cp -R "$layer/dynamic-recipes/meta-oe/recipes-core/yocto-dev/files/meta-hello" "$work/unkernel/"
 cat > "$work/build/conf/bblayers.conf" <<CONF
 LCONF_VERSION = "7"
 BBPATH = "\${TOPDIR}:$work/unkernel"
 BBFILES = "$work/unkernel/recipes-core/*/*.bb"
-BBLAYERS = "$disk/layers/openembedded-core/meta $disk/layers/meta-yocto/meta-poky $disk/layers/openembedded-core/meta-skeleton"
+BBLAYERS = "$disk/layers/openembedded-core/meta $disk/layers/meta-yocto/meta-poky $work/unkernel/meta-hello"
 CONF
 if [ -n "$settings" ]; then
 	# Build it on this PC. Finished parts of the target do not depend on the PC's architecture.
@@ -52,7 +51,6 @@ if [ -n "$settings" ]; then
 		EXTRA_IMAGEDEPENDS:remove = "unkernel-web:do_deploy"
 		EXTRA_IMAGECMD:erofs:forcevariable = "-zlz4hc -C65536 -L kwroot"
 		INHERIT += "rm_work"
-		PREFERRED_VERSION_hello = "1.0"
 		$settings
 	CONF
 	(
@@ -79,7 +77,6 @@ SSTATE_DIR = "$disk/sstate"
 SSTATE_MIRRORS = "${SSTATE_DIR:+file://.* file://$SSTATE_DIR/PATH }file://.* http://sstate.yoctoproject.org/all/PATH;downloadfilename=PATH"
 EXTRA_IMAGEDEPENDS:remove = "unkernel-web:do_deploy"
 INHERIT += "rm_work"
-PREFERRED_VERSION_hello = "1.0"
 $settings
 INHERIT:remove = "uninative"
 NATIVELSBSTRING = "universal"
@@ -115,6 +112,8 @@ mkdir "$work/copy"
 cp -a --reflink=auto "$disk/layers" "$disk/downloads" "$disk/hashserv.db" "$work/copy/"
 cp -RL --reflink=auto "$disk/sstate" "$work/copy/"
 rm -rf "$work"/copy/layers/*/.git
+# The guest compiles this one itself.
+find "$work/copy/sstate" -name 'sstate:hello:*' -delete
 echo "$target" > "$work/copy/target"
 echo "$settings" > "$work/copy/local.conf"
 mkfs.erofs -L yocto-cache "$work/yocto-cache.erofs" "$work/copy" > /dev/null

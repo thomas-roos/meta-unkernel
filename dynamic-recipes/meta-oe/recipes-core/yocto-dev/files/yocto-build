@@ -26,6 +26,10 @@ else
     get meta-yocto wrynose https://git.yoctoproject.org/meta-yocto
 fi
 
+# Hello World, to change: its source, recipe and image. useradd has put it there already.
+hello=$HOME/meta-hello
+[ -d "$hello" ] || cp -R /etc/skel/meta-hello "$hello"
+
 if [ ! -e build/conf/local.conf ]; then
     mkdir -p build/conf
     cat > build/conf/bblayers.conf <<CONF
@@ -33,7 +37,7 @@ LCONF_VERSION = "7"
 # The machine unkernel, as the layer meta-unkernel has it.
 BBPATH = "\${TOPDIR}:/usr/share/yocto-dev"
 BBFILES = "/usr/share/yocto-dev/recipes-core/*/*.bb"
-BBLAYERS = "$layers/openembedded-core/meta $layers/meta-yocto/meta-poky $layers/openembedded-core/meta-skeleton"
+BBLAYERS = "$layers/openembedded-core/meta $layers/meta-yocto/meta-poky $hello"
 CONF
     cat > build/conf/local.conf <<CONF
 MACHINE = "${MACHINE:-unkernel}"
@@ -42,8 +46,7 @@ CONF_VERSION = "2"
 BB_SIGNATURE_HANDLER = "OEEquivHash"
 BB_HASHSERVE = "auto"
 INHERIT += "rm_work"
-# "yocto-build hello", the smallest: one C file, which the layer has. Its program stays, to run it.
-PREFERRED_VERSION_hello = "1.0"
+# "yocto-build hello" is the smallest target. Its program stays, to run it.
 RM_WORK_EXCLUDE = "hello"
 # This image is no distribution that the Yocto Project tests on.
 SANITY_TESTED_DISTROS:forcevariable = ""

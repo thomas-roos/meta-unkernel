@@ -413,6 +413,12 @@ yocto-build           # core-image-minimal; or: yocto-build TARGET, yocto-build 
 tmux                  # and in a second pane: htop
 ```
 
+Or in VS Code (the button **VS Code**): it opens `hello.c` from `~/meta-hello`, a
+small layer with Hello World, its recipe and the image. Change it, and press
+**yocto-build** in the status bar (Ctrl+Shift+B): that saves all files and runs
+the build in VS Code's terminal. The page's button **Boot the image** then boots
+the result, where `helloworld` runs.
+
 - **The cache disk** (2 GB) holds the layers, the finished parts from the
   mirror, the hash equivalence database and uninative, so the build needs no
   network. Without the disk `yocto-build` fetches all of that; in the browser
