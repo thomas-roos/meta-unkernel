@@ -527,6 +527,43 @@ static void cloexec_at_0(void)
 	if (saved >= 0) dup2(saved, 0), close(saved);
 }
 
+/* Descriptors that are closed on exec, and come in pairs, by a message, or in numbers. */
+static void cloexec_others(void)
+{
+	int s[2], st = -1, sent, got = -1, many[100], ok = 1;
+	char c = 0, buf[CMSG_SPACE(sizeof(int))] = { 0 };
+	struct iovec v = { &c, 1 };
+	struct msghdr m = { .msg_iov = &v, .msg_iovlen = 1, .msg_control = buf, .msg_controllen = sizeof(buf) };
+	struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+
+	check("socketpair", !socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, s));
+	pid_t p = fork();
+	if (!p) _exit(write(s[0], "x", 1) != 1);
+	check("the child writes to a socketpair", p > 0 && waitpid(p, &st, 0) == p && !st);
+	check("and this one reads it", !st && read(s[1], &c, 1) == 1 && c == 'x');
+
+	sent = open("/dev/zero", O_RDONLY);
+	h->cmsg_len = CMSG_LEN(sizeof(int)), h->cmsg_level = SOL_SOCKET, h->cmsg_type = SCM_RIGHTS;
+	memcpy(CMSG_DATA(h), &sent, sizeof(int));
+	check("send a descriptor", sendmsg(s[0], &m, 0) == 1);
+	memset(buf, 0, sizeof(buf));
+	check("receive it", recvmsg(s[1], &m, MSG_CMSG_CLOEXEC) == 1 && (h = CMSG_FIRSTHDR(&m)) && h->cmsg_type == SCM_RIGHTS);
+	if (h) memcpy(&got, CMSG_DATA(h), sizeof(int));
+	st = -1;
+	if (!(p = fork())) _exit(read(got, &c, 1) != 1 || c);
+	check("the child reads a received descriptor", p > 0 && waitpid(p, &st, 0) == p && !st);
+	close(s[0]), close(s[1]), close(sent), close(got);
+
+	for (int i = 0; i < 100; i++) ok &= (many[i] = open("/dev/zero", O_RDONLY | O_CLOEXEC)) >= 0;
+	st = -1;
+	if (!(p = fork())) {
+		for (int i = 0; i < 100; i++) ok &= read(many[i], &c, 1) == 1;
+		_exit(!ok);
+	}
+	check("the child has all of 100", p > 0 && waitpid(p, &st, 0) == p && !st && ok);
+	for (int i = 0; i < 100; i++) close(many[i]);
+}
+
 static void cpu_time(void)
 {
 	struct timespec a, b;
@@ -565,6 +602,7 @@ int main(void)
 	messages();
 	cloexec_by_ioctl();
 	cloexec_at_0();
+	cloexec_others();
 	cpu_time();
 	check("system()", WEXITSTATUS(system("exit 5")) == 5);
 	pid = fork();

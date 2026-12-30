@@ -1218,7 +1218,7 @@ new file mode 100644
 index 0000000..17fab04
 --- /dev/null
 +++ b/src/internal/wasm32/syscall.c
-@@ -0,0 +1,1246 @@
+@@ -0,0 +1,1253 @@
 +/*
 + * Linux's system calls for a WebAssembly program: those that wait for data
 + * (read, write) are WASI's, the others go to the guest's kernel through
@@ -1903,6 +1903,7 @@ index 0000000..17fab04
 +extern char __stack_low[], __stack_high[]; /* the linker's */
 +
 +/* recvmsg() and sendmsg(): a control message's length has 64 bits there. */
++static long mark(long fd, int on);
 +static long do_msg(int out, int fd, struct msghdr *m, int flags)
 +{
 +	struct ul_msghdr u = { m->msg_name, m->msg_namelen, (void *)m->msg_iov, m->msg_iovlen, 0, 0, 0 };
@@ -1946,6 +1947,8 @@ index 0000000..17fab04
 +			}
 +			memcpy(to + used, &h, sizeof(h));
 +			memcpy(to + used + CMSG_LEN(0), k + 1, len);
++			if (k->level == SOL_SOCKET && k->type == SCM_RIGHTS)
++				for (uint32_t i = 0; i < len / 4; i++) mark(((int *)(k + 1))[i], flags & MSG_CMSG_CLOEXEC);
 +			used += CMSG_SPACE(len);
 +			n += UL_CMSG_SPACE(len);
 +		}
@@ -2146,6 +2149,10 @@ index 0000000..17fab04
 +	case SYS_pipe2:
 +		r = LINUX(nr, a, b);
 +		if (!r) mark(((int *)P(a))[0], b & O_CLOEXEC), mark(((int *)P(a))[1], b & O_CLOEXEC);
++		return r;
++	case SYS_socketpair:
++		r = LINUX(nr, a, b, c, d);
++		if (!r) mark(((int *)P(d))[0], b & SOCK_CLOEXEC), mark(((int *)P(d))[1], b & SOCK_CLOEXEC);
 +		return r;
 +	case SYS_fcntl64:
 +		if (b == F_GETLK || b == F_OFD_GETLK) return ul_call(nr, ul_imm(a), ul_imm(b), ul_inout(P(c), 32));
@@ -2916,7 +2923,7 @@ new file mode 100644
 index 0000000..f238d64
 --- /dev/null
 +++ b/src/setjmp/wasm32/setjmp.c
-@@ -0,0 +1,402 @@
+@@ -0,0 +1,405 @@
 +/*
 + * setjmp(), longjmp() and fork(), with binaryen's Asyncify, which the program
 + * must be put through (wasm-opt --asyncify): the program's stack is unwound
@@ -3219,15 +3226,18 @@ index 0000000..f238d64
 +{
 +	static char var[32];
 +	const char *envp[] = { var, 0 };
-+	struct pp_action act[64] = { { .op = PP_DUP2, .fd = pipe_fds[0], .arg = pipe_fds[0] } };
 +	int32_t pid = 0;
-+	int n = 1, e;
++	int n = 1, all = 2, e;
++
++	for (int i = 0; i < WASM_FDS; i++) all += __wasm_cloexec[i / 32] >> i % 32 & 1;
++	struct pp_action act[all];
++	act[0] = (struct pp_action){ .op = PP_DUP2, .fd = pipe_fds[0], .arg = pipe_fds[0] };
 +
 +	/* The others it inherits. */
-+	for (int i = 0; i < WASM_FDS && n < 64; i++)
++	for (int i = 0; i < WASM_FDS && n < all - 1; i++)
 +		if (__wasm_cloexec[i / 32] >> i % 32 & 1)
 +			act[n++] = (struct pp_action){ .op = PP_DUP2, .fd = i, .arg = i };
-+	if (pipe_fds[1] > 2) act[n++ % 64] = (struct pp_action){ .op = PP_CLOSE, .fd = pipe_fds[1] };
++	if (pipe_fds[1] > 2) act[n++] = (struct pp_action){ .op = PP_CLOSE, .fd = pipe_fds[1] };
 +	memcpy(var, "WASI_FORK=", 10);
 +	for (int i = pipe_fds[0], j = 14; j >= 10; j--, i /= 10) var[j] = '0' + i % 10;
 +	e = pp_spawn(&(struct pp_spawn){ .path = __wasm_self(), .argv = (void *)__wasm_argv, .envp = envp, .actions = act, .n_actions = n }, &pid);
