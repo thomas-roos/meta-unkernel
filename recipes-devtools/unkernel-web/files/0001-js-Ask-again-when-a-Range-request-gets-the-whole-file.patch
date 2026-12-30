@@ -1,0 +1,129 @@
+From: Thomas Roos <thomas@roosesweb.de>
+Date: Wed, 30 Dec 2026 15:08:41 +0100
+Subject: [PATCH] js: Ask again when a Range request gets the whole file
+
+GitHub Pages answers a Range request now and then with status 200 and the
+whole file, although it serves ranges of that file before and after. Each
+such answer was an I/O error for the guest: a BitBake build from a cache
+disk on GitHub Pages lost its sstate files that way, and its own disk
+became unusable.
+
+Ask again up to three times in about two seconds, then take the range out
+of the whole file, which is there after all. Not if the file is over
+100 MiB (GitHub takes none) or of unknown size: that is a server without
+Range support, and is reported as before.
+
+Upstream-Status: Pending
+---
+diff --git a/js/core/block.ts b/js/core/block.ts
+index 6c46fd42..d8be39b3 100644
+--- a/js/core/block.ts
++++ b/js/core/block.ts
+@@ -1448,6 +1448,44 @@ export interface DistroHeader {
+ 
+ const HEADER_MAGIC = "KWDISTRO";
+ 
++/** The largest file fetchRange() reads from its start: GitHub's limit for one. */
++const MAX_WHOLE = 100 * 1024 * 1024;
++
++/**
++ * fetch() a range. GitHub Pages now and then answers with the whole file (200),
++ * although it serves ranges of it before and after, and a read that fails is an
++ * I/O error for the guest. So ask again three times, then take the range out of
++ * the whole file, unless that is larger than MAX_WHOLE or of unknown size.
++ */
++async function fetchRange(url: string, init: RequestInit): Promise<Response> {
++	const m = /^bytes=(\d+)-(\d+)$/.exec(new Headers(init.headers).get("range") ?? "");
++	for (let ms = 250; ; ms *= 2) {
++		const r = await fetch(url, init);
++		if (!m || r.status !== 200) return r;
++		if (ms > 1000) {
++			const size = r.headers.get("content-encoding") ? 0 : Number(r.headers.get("content-length"));
++			const start = Number(m[1]), end = Math.min(Number(m[2]) + 1, size);
++			if (!r.body || size > MAX_WHOLE || start >= end) return r;
++			const out = new Uint8Array(end - start), reader = r.body.getReader();
++			let pos = 0;
++			while (pos < end) {
++				const { done, value } = await reader.read();
++				if (done) throw new Error(`${url}: the whole file ended at ${pos} of ${size}`);
++				const part = value.subarray(Math.max(0, start - pos), Math.max(0, end - pos));
++				if (part.length) out.set(part, Math.max(0, pos - start));
++				pos += value.length;
++			}
++			void reader.cancel().catch(() => {});
++			const headers = new Headers(r.headers);
++			headers.set("content-range", `bytes ${start}-${end - 1}/${size}`);
++			headers.set("content-length", String(out.length));
++			return new Response(out, { status: 206, headers });
++		}
++		void r.body?.cancel().catch(() => {});
++		await new Promise((resolve) => setTimeout(resolve, ms));
++	}
++}
++
+ /**
+  * The total size in a 206 response to a Range request for [start, end),
+  * after checking that its Content-Range is that interval (cut at the end of
+@@ -1619,7 +1657,7 @@ export class HttpBase implements DiskBase {
+ 	static async open(url: string, { chunkSize = 256 * 1024, maxRequest = 4 * 1024 * 1024, readAhead = 4 * 1024 * 1024, strict = false, ignoreValidator = false, prefetch, background, cacheTurns = false, log }: HttpBaseOptions = {}): Promise<HttpBase> {
+ 		// The one request that asks the server (a cached copy is revalidated):
+ 		// its validator is what every later, cached response is held to.
+-		const r = await fetch(url, { headers: { range: `bytes=0-${chunkSize - 1}` }, cache: "no-cache" });
++		const r = await fetchRange(url, { headers: { range: `bytes=0-${chunkSize - 1}` }, cache: "no-cache" });
+ 		if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
+ 		if (r.status !== 206) {
+ 			void r.body?.cancel().catch(() => {});
+@@ -1735,7 +1773,7 @@ export class HttpBase implements DiskBase {
+ 	async #get(url: string, headers: Record<string, string> | undefined, ok: (r: Response) => void, cached: boolean): Promise<Response> {
+ 		const init: RequestInit = headers ? { headers } : {};
+ 		if (!cached || !this.#seen) {
+-			const r = await fetch(url, cached ? init : { ...init, cache: "no-store" });
++			const r = await fetchRange(url, cached ? init : { ...init, cache: "no-store" });
+ 			ok(r);
+ 			return r;
+ 		}
+@@ -1744,7 +1782,7 @@ export class HttpBase implements DiskBase {
+ 			ok(c);
+ 			return c;
+ 		} catch {}
+-		const r = await fetch(url, { ...init, cache: "reload" });
++		const r = await fetchRange(url, { ...init, cache: "reload" });
+ 		ok(r);
+ 		return r;
+ 	}
+diff --git a/test/block.test.ts b/test/block.test.ts
+index 3c931cb2..31a8a2af 100644
+--- a/test/block.test.ts
++++ b/test/block.test.ts
+@@ -2122,3 +2122,31 @@ test("CowDisk.read: a short block or base reply reads as zeros past its end", as
+ 	sparse.readInto(0, [v]);
+ 	assert.deepEqual(v, sparse.read(0, B));
+ });
++
++test("HttpBase: a Range request that gets the whole file is asked again, then cut out of it", async (t) => {
++	const img = Uint8Array.from({ length: 10 }, (_, i) => i + 1);
++	let whole = 0, asked = 0, length: string | undefined = "10";
++	t.mock.method(globalThis, "fetch", async (_url: string, init?: RequestInit) => {
++		asked++;
++		if (whole-- > 0) {
++			// In pieces of 3 bytes, so that ranges start and end within one.
++			const body = new ReadableStream({ start(c) { for (let i = 0; i < 10; i += 3) c.enqueue(img.slice(i, i + 3)); c.close(); } });
++			return new Response(body, { status: 200, headers: { etag: '"disk"', ...(length && { "content-length": length }) } });
++		}
++		const [s, e] = /bytes=(\d+)-(\d+)/.exec(new Headers(init?.headers).get("range")!)!.slice(1).map(Number) as [number, number];
++		const end = Math.min(e, img.length - 1);
++		return new Response(img.slice(s, end + 1), { status: 206, headers: { "content-range": `bytes ${s}-${end}/${img.length}`, etag: '"disk"' } });
++	});
++	const url = "https://example.invalid/disk", o = { chunkSize: 4, readAhead: false as const, log: () => {} };
++	whole = 2;
++	const b = await HttpBase.open(url, o);
++	assert.equal(asked, 3);
++	assert.deepEqual(await b.read(4, 4), img.subarray(4, 8));
++	// Never a range: every chunk comes out of the whole file, also the last, short one.
++	whole = Infinity;
++	const w = await HttpBase.open(url, { ...o, strict: true });
++	assert.equal(w.size, 10);
++	assert.deepEqual(await w.read(0, 10), img);
++	// Of unknown size, or too large: the server has no Range support.
++	for (length of [undefined, String(101 * 1024 * 1024)]) await assert.rejects(HttpBase.open(url, o), /does not support Range requests/);
++});
