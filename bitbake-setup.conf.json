@@ -69,7 +69,7 @@
                     }
                 },
                 "branch": "master",
-                "rev": "384efe6f33715bf111397590a7f4275265d33ca5"
+                "rev": "d4a89fb50829093a09d45ad11d691ff35e7afb9d"
             },
             "path": "meta-flutter"
         }
