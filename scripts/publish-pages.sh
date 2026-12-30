@@ -14,9 +14,17 @@ trap 'rm -rf "$tmp"' EXIT
 
 # page <deploy dir> <image> <directory>
 page() {
-    local img=$2-unkernel.rootfs.erofs name
+    # A deploy directory is named after its MACHINE.
+    local img=$2-$(basename "$1").rootfs.erofs name d
     mkdir -p "$3"
     cp -r "$1/unkernel-web/." "$3/"
+    # The kernel and the SDK (about 19 MB) once for all pages: GitHub Pages takes 1 GB.
+    for d in unkernel xterm; do
+        if [ "$3" != "$tmp" ] && diff -rq "$tmp/$d" "$3/$d" > /dev/null; then
+            rm -r "${3:?}/$d"
+            sed -i "s|\"\(\./\)\?$d/|\"../$d/|" "$3/index.html"
+        fi
+    done
     # Under a name with its content hash, which image.txt gives the page: the
     # page names its data disk after it and trusts its ranges by size alone.
     name=${img%.erofs}-$(sha256sum -b "$1/$img" | cut -c1-12).erofs

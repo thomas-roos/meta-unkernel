@@ -214,8 +214,9 @@ no such limits).
 image on the `gh-pages` branch for GitHub Pages (`PAGES_REMOTE` sets the
 repository, default the layer's `origin`). More examples follow as
 `<deploy dir> <image> <name>`, each in a directory of that name that the first
-page links to; an image over 64 MB is split, as GitHub takes no file over
-100 MB. The image gets its content hash
+page links to; they share the first page's kernel and SDK where those are the
+same. An image over 64 MB is split, as GitHub takes no file over 100 MB. The
+image gets its content hash
 in its name and `image.txt` names it; the page reads that, and checks the
 image's ranges by size only (GitHub Pages' edge nodes serve one file with
 ETags a second apart, unkernel#239).
