@@ -277,47 +277,44 @@ Limits:
   cannot call `fork()` or `setjmp()`. A callback of `qsort()`'s or `bsearch()`'s
   can; those of other functions of the C library cannot.
 
-Speed, the same image with busybox for aarch64 (musl too) and for wasm
-(2026-12-28, Ryzen 9 9900X, Node.js 24, 2 CPUs, median of 3 runs):
+Speed, measured on one PC with nothing else running (2026-12-30, Ryzen 9 9900X,
+Node.js 24, 2 CPUs in the guest; median of 3 rounds, the systems in turn).
+**wasm** and **aarch64** are the images `core-image-minimal` of the machines
+`unkernel-wasm32` and `unkernel`. **Alpine** and **Debian 13** are the systems
+that unkernel itself offers, with its release 0.3.0-261211-8c60aa6. **Native** is
+a static BusyBox on the PC itself.
 
-| | aarch64 (JIT) | wasm | wasm is |
-|---|---|---|---|
-| `awk` loop, 5 M rounds | 24.99 s | 3.19 s | 7.8 times as fast |
-| `sort -n`, 200,000 lines | 9.01 s | 1.32 s | 6.8 times as fast |
-| `grep`, 800,000 lines | 3.11 s | 0.62 s | 5.0 times as fast |
-| `sed`, 800,000 lines | 7.66 s | 1.65 s | 4.6 times as fast |
-| shell loop, 200,000 rounds | 2.76 s | 0.93 s | 3.0 times as fast |
-| `gzip`, 800,000 lines | 2.33 s | 0.79 s | 2.9 times as fast |
-| `sha256sum`, 64 MB | 0.71 s | 0.54 s | 1.3 times as fast |
-| `md5sum`, 64 MB | 0.21 s | 0.40 s | 1.9 times as slow |
-| `wc`, 800,000 lines | 0.21 s | 0.40 s | 1.9 times as slow |
-| `cat` into a pipe, 64 MB | 0.03 s | 0.97 s | about 30 times as slow |
-| subshell (`fork`) | 0.15 ms | 1.6 ms | 11 times as slow |
-| command (`fork` and `exec`) | 0.35 ms | 1.9 ms | 5 times as slow |
-| `echo` into `cat` | 0.5 ms | 3.5 ms | 7 times as slow |
-| boot to the login (median of 5) | 0.31 s | 0.51 s | 1.6 times as slow |
-| root disk (erofs) | 877 kB | 709 kB | 19 % smaller |
+| | native | wasm | aarch64 | Alpine | Debian | wasm against aarch64 |
+|---|---|---|---|---|---|---|
+| `awk` loop, 3 M rounds | 0.72 s | 0.84 s | 8.25 s | 22.20 s | 0.95 s | 9.8 times as fast |
+| `sed`, 400,000 lines | 0.26 s | 0.34 s | 1.53 s | 5.10 s | 2.42 s | 4.5 times as fast |
+| `grep`, 400,000 lines | 0.10 s | 0.15 s | 0.60 s | 1.67 s | 0.01 s | 4.0 times as fast |
+| `sort -n`, 100,000 lines | 0.09 s | 0.39 s | 1.44 s | 5.05 s | 0.53 s | 3.7 times as fast |
+| `gzip`, 9 MB | 0.28 s | 0.37 s | 1.24 s | 1.93 s | 1.05 s | 3.4 times as fast |
+| `sha256sum`, 32 MB | 0.02 s | 0.12 s | 0.38 s | 0.34 s | 0.12 s | 3.2 times as fast |
+| shell loop, 200,000 rounds | 0.16 s | 0.83 s | 2.56 s | 3.94 s | 3.06 s | 3.1 times as fast |
+| command from a script | 0.05 ms | 0.57 ms | 0.76 ms | 0.43 ms | 0.47 ms | 1.3 times as fast |
+| `echo` into `cat` | 0.12 ms | 1.72 ms | 0.82 ms | 0.48 ms | 1.00 ms | 2.1 times as slow |
+| subshell (`fork`) | 0.07 ms | 0.80 ms | 0.17 ms | 0.17 ms | 0.15 ms | 4.7 times as slow |
+| `cat` into a pipe, 32 MB | 0.01 s | 0.10 s | 0.01 s | 0.01 s | 0.01 s | about 10 times as slow |
 
-So computing is faster, and what makes many system calls or processes is
-slower: each system call is a round trip between the guest and the host.
-The table is from before the changes above that made wasm faster. Now, against
-native x86-64 Linux on the same PC (2026-12-28, the same busybox version and
-static musl):
+Computing is three to ten times as fast as on aarch64, and `awk`, `sed`, `gzip`
+and `grep` need 1.2 to 1.5 times as long as natively. `fork()` and pipes are
+slower than on aarch64. All systems but Debian use BusyBox; Debian has mawk, dash
+and the GNU tools, so its column compares programs too. Native `sha256sum` uses
+the processor's own instructions for it. The clock counts in steps of 0.01 s.
 
-| | native | wasm | wasm needs |
-|---|---|---|---|
-| `sed`, 400,000 lines | 0.19 s | 0.18 s | the same |
-| `sha256sum`, 57 MB | 0.14 s | 0.15 s | the same |
-| `gzip`, 19 MB | 0.22 s | 0.26 s | 1.2 times as long |
-| `grep`, 400,000 lines | 0.17 s | 0.21 s | 1.2 times as long |
-| `awk` loop, 3 M rounds | 0.70 s | 0.89 s | 1.3 times as long |
-| `sort`, 200,000 lines | 0.09 s | 0.19 s | 2.1 times as long |
-| shell loop, 200,000 rounds | 0.16 s | 0.51 s | 3.2 times as long |
-| command from a script | 0.15 ms | 0.45 ms | 3 times as long |
-| `echo` into `cat` | 0.15 ms | 1.30 ms | 9 times as long |
-| subshell (`fork`) | 0.05 ms | 0.55 ms | 11 times as long |
+Python 3.15, the same version everywhere:
 
-A system call takes 0.3 µs, 4 kB through a pipe 0.8 µs.
+| | native | wasm | aarch64 | wasm against aarch64 |
+|---|---|---|---|---|
+| Function calls (`fib(27)`) | 0.010 s | 0.041 s | 0.349 s | 8.5 times as fast |
+| Dictionary and strings | 0.046 s | 0.281 s | 2.063 s | 7.3 times as fast |
+| Regular expressions | 0.028 s | 0.083 s | 0.931 s | 11 times as fast |
+| JSON | 0.024 s | 0.093 s | 0.887 s | 9.5 times as fast |
+
+Boot to the shell in Chrome, 4 CPUs: wasm (BusyBox's init) 0.5 s and 0.6 s,
+aarch64 (systemd) 4.5 s and 4.8 s.
 
 ### WebAssembly as an architecture
 
@@ -367,9 +364,9 @@ shows the display above the terminal.
 - The engine uses threads, so the kernel needs at least two CPUs. No sound.
 - WASD moves. In the page click the picture to capture the mouse, Esc frees it.
 
-At 640x480 it draws 320 to 450 frames per second with the CLI and 330 to 390 in
-Chrome (2026-12-28, Ryzen 9 9900X, first map, standing still). The image has
-16 MB, with the tests of LZDoom and musl-wasm.
+In Chrome it draws 1280x720 at a steady 200 frames per second, its own default
+limit (2026-12-30, Ryzen 9 9900X, first map, standing still). The image has
+18 MB, with the tests of LZDoom and musl-wasm.
 
 ## Weston and Flutter
 
@@ -449,8 +446,15 @@ the result, where `helloworld` runs.
 - `?mem=` is in MiB, at most 4095. `?disk=` is in GiB, in the browser's private
   file system; Reset deletes it. `?more=` is another disk, read-only.
 
-Measured on a Ryzen 9 9900X that was busy with other builds (2026-12-29 and
-2026-12-30), without a network:
+Measured on a Ryzen 9 9900X, without a network. In Chrome with 16 CPUs and
+nothing else running (2026-12-30):
+
+| | |
+|---|---|
+| `unkernel-image-hello` from an empty disk | 7 min 24 s |
+| The same image again after a change to `hello.c` | 3 min 7 s |
+
+While the PC was busy with other builds (2026-12-29 and 2026-12-30):
 
 | | |
 |---|---|
@@ -458,9 +462,7 @@ Measured on a Ryzen 9 9900X that was busy with other builds (2026-12-29 and
 | The same with the aarch64 Python | 512 s |
 | `core-image-minimal` from an empty disk, 8 CPUs, CLI | 10 min 27 s |
 | The package `hello` from an empty disk, 16 CPUs, Chrome | 6 min 20 s |
-| `unkernel-image-hello` from an empty disk, 16 CPUs, Chrome | 13 min 59 s |
-| The same image again after a change to `hello.c` | 3 min 54 s |
-| Boot of that image in a second tab, 2 CPUs | 0.7 s to 5.7 s |
+| Boot of `unkernel-image-hello` in a second tab, 2 CPUs | 0.7 s to 5.7 s |
 
 Only BitBake's Python is WebAssembly. The other programs of the image and of the
 build, the compiler included, are aarch64. For the package `hello` the compiler
