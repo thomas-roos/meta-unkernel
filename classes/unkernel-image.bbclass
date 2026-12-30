@@ -7,7 +7,8 @@
 inherit extrausers
 # extrausers does not ask for useradd itself, and not every image has a package that does.
 do_rootfs[depends] += "shadow-native:do_populate_sysroot"
-EXTRA_USERS_PARAMS:append = " useradd -m -U -s /bin/sh -G video,input,audio user; usermod -p '' user;"
+# With --prefix useradd would take the build host's /etc/skel, hence -k.
+EXTRA_USERS_PARAMS:append = " useradd -m -k ${IMAGE_ROOTFS}${sysconfdir}/skel -U -s /bin/sh -G video,input,audio user; usermod -p '' user;"
 
 # /usr/lib/kw-image: an id that changes with every image, so unkernel knows
 # when to reset a saved overlay.
