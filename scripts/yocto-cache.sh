@@ -8,6 +8,7 @@
 #   writes <work directory>/yocto-cache.erofs. SSTATE_DIR=<directory>: look there first.
 # It needs what a Yocto build needs, and mkfs.erofs.
 set -euo pipefail
+command -v mkfs.erofs > /dev/null || { echo "mkfs.erofs is missing (erofs-utils)" >&2; exit 1; }
 layer=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$1"
 work=$(cd "$1" && pwd) target=${2:-core-image-minimal}
@@ -24,6 +25,7 @@ get openembedded-core wrynose https://git.openembedded.org/openembedded-core
 get meta-yocto wrynose https://git.yoctoproject.org/meta-yocto
 
 # The same pieces of this layer as in the image (recipe yocto-dev).
+rm -rf "$work/unkernel"
 mkdir -p "$work/unkernel/recipes-core"
 cp -R "$layer/conf" "$layer/classes" "$work/unkernel/"
 cp -R "$layer/recipes-core/kw-distro" "$work/unkernel/recipes-core/"
