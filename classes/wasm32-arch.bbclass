@@ -80,6 +80,9 @@ CFLAGS:append:pn-sqlite3:wasm32 = " -DSQLITE_OMIT_WAL"
 do_configure:append:pn-perl:wasm32() {
     sed -i 's/LINKTYPE=static static$/LINKTYPE=static/' ${B}/Makefile
     grep -q 'LINKTYPE=static$' ${B}/Makefile || bbfatal "perl-cross's Makefile has changed"
+    # The modules in a module's directory: perl-cross only links the module itself.
+    sed -i '/^static_pmn = /a static_pmn += $(addprefix Encode::,Byte CN EBCDIC JP KR Symbol TW Unicode)' ${B}/Makefile
+    grep -q '^static_pmn += ' ${B}/Makefile || bbfatal "perl-cross's Makefile has changed"
 }
 
 # Only for linking perl again, and with paths of the build.
