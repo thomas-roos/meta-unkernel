@@ -499,6 +499,34 @@ static void messages(void)
 }
 
 // The kernel's task sleeps while the program computes.
+/* As Python's subprocess: close on exec by ioctl(), and a fork() in between. */
+static void cloexec_by_ioctl(void)
+{
+	int fd = open("/dev/null", O_RDONLY), st = -1;
+	check("FIOCLEX", fd >= 0 && !ioctl(fd, FIOCLEX) && fcntl(fd, F_GETFD) == FD_CLOEXEC);
+	pid_t p = fork();
+	if (!p) _exit(fcntl(fd, F_GETFD) != FD_CLOEXEC || dup2(fd, 0) != 0);
+	check("a descriptor with FIOCLEX is there after fork()", p > 0 && waitpid(p, &st, 0) == p && !st);
+	close(fd);
+}
+
+/* A pipe at descriptor 0, which was closed: fork() passes it on as any other. */
+static void cloexec_at_0(void)
+{
+	int fds[2], st = -1, saved = dup(0);
+	struct f_owner_ex own = { F_OWNER_PID, getpid() }, got = { 0 };
+
+	close(0);
+	check("a pipe at the closed descriptor 0", !pipe2(fds, O_CLOEXEC) && fds[0] == 0);
+	check("F_SETOWN_EX and F_GETOWN_EX", !fcntl(fds[0], F_SETOWN_EX, &own) && !fcntl(fds[0], F_GETOWN_EX, &got) &&
+		got.type == own.type && got.pid == own.pid);
+	pid_t p = fork();
+	if (!p) _exit(fcntl(0, F_GETFD) != FD_CLOEXEC || close(0) != 0);
+	check("the child has it too", p > 0 && waitpid(p, &st, 0) == p && !st);
+	close(fds[0]), close(fds[1]);
+	if (saved >= 0) dup2(saved, 0), close(saved);
+}
+
 static void cpu_time(void)
 {
 	struct timespec a, b;
@@ -535,6 +563,8 @@ int main(void)
 	more_calls();
 	sizes();
 	messages();
+	cloexec_by_ioctl();
+	cloexec_at_0();
 	cpu_time();
 	check("system()", WEXITSTATUS(system("exit 5")) == 5);
 	pid = fork();

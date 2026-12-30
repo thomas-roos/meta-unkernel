@@ -48,7 +48,7 @@ Signed-off-by: Thomas Roos <thomas@roosesweb.de>
  src/env/wasm32/__main_argc_argv.c      |    8 +
  src/env/wasm32/__set_thread_area.c     |    7 +
  src/internal/wasm32/posix-proc.h       |  154 ++++
- src/internal/wasm32/syscall.c          | 1241 ++++++++++++++++++++++++++++++++
+ src/internal/wasm32/syscall.c          | 1246 ++++++++++++++++++++++++++++++++
  src/internal/wasm32/unkernel-linux.h   |  100 +++
  src/internal/wasm32/wasm.h             |   66 ++
  src/linux/wasm32/setgroups.c           |    9 +
@@ -71,7 +71,7 @@ Signed-off-by: Thomas Roos <thomas@roosesweb.de>
  src/thread/wasm32/pthread_cancel.c     |   55 ++
  src/thread/wasm32/pthread_getattr_np.c |   15 +
  src/unistd/wasm32/setxid.c             |   91 +++
- 48 files changed, 3409 insertions(+)
+ 48 files changed, 3414 insertions(+)
 
 diff --git a/arch/wasm32/atomic_arch.h b/arch/wasm32/atomic_arch.h
 new file mode 100644
@@ -1218,7 +1218,7 @@ new file mode 100644
 index 0000000..17fab04
 --- /dev/null
 +++ b/src/internal/wasm32/syscall.c
-@@ -0,0 +1,1241 @@
+@@ -0,0 +1,1246 @@
 +/*
 + * Linux's system calls for a WebAssembly program: those that wait for data
 + * (read, write) are WASI's, the others go to the guest's kernel through
@@ -2151,12 +2151,17 @@ index 0000000..17fab04
 +		if (b == F_GETLK || b == F_OFD_GETLK) return ul_call(nr, ul_imm(a), ul_imm(b), ul_inout(P(c), 32));
 +		if (b == F_SETLK || b == F_SETLKW || b == F_OFD_SETLK || b == F_OFD_SETLKW)
 +			return ul_call(nr, ul_imm(a), ul_imm(b), ul_in(P(c), 32));
++		if (b == F_GETOWN_EX) return ul_call(nr, ul_imm(a), ul_imm(b), ul_out(P(c), sizeof(struct f_owner_ex)));
++		if (b == F_SETOWN_EX) return ul_call(nr, ul_imm(a), ul_imm(b), ul_in(P(c), sizeof(struct f_owner_ex)));
 +		if (b == F_SETFD && foreign(a)) return -EBADF;
 +		r = ul_call(nr, ul_imm(a), ul_imm(b), ul_imm((long)c));
 +		if (r >= 0 && b == F_SETFD) mark(a, c & FD_CLOEXEC);
 +		if (b == F_DUPFD || b == F_DUPFD_CLOEXEC) mark(r, b == F_DUPFD_CLOEXEC);
 +		return r;
-+	case SYS_ioctl: return do_ioctl(a, b, c);
++	case SYS_ioctl:
++		r = do_ioctl(a, b, c);
++		if (!r && (b == FIOCLEX || b == FIONCLEX)) mark(a, b == FIOCLEX);
++		return r;
 +
 +	case SYS_mmap2: return d & MAP_ANONYMOUS ? d & MAP_FIXED ? -EINVAL : LOCKED(map(b)) : map_file(b, d, e, f);
 +	case SYS_munmap: return __wasm_unmap(a, b);
@@ -3219,7 +3224,7 @@ index 0000000..f238d64
 +	int n = 1, e;
 +
 +	/* The others it inherits. */
-+	for (int i = 3; i < WASM_FDS && n < 64; i++)
++	for (int i = 0; i < WASM_FDS && n < 64; i++)
 +		if (__wasm_cloexec[i / 32] >> i % 32 & 1)
 +			act[n++] = (struct pp_action){ .op = PP_DUP2, .fd = i, .arg = i };
 +	if (pipe_fds[1] > 2) act[n++ % 64] = (struct pp_action){ .op = PP_CLOSE, .fd = pipe_fds[1] };
