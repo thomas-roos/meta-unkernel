@@ -45,7 +45,7 @@
                     }
                 },
                 "branch": "master",
-                "rev": "d6c2ba0173fcf78886d969bdff268e29461b1214"
+                "rev": "c05db65eb8cfee3f9464185fc68126bcb591ba21"
             },
             "path": "meta-openembedded"
         },
@@ -69,7 +69,7 @@
                     }
                 },
                 "branch": "master",
-                "rev": "384efe6f33715bf111397590a7f4275265d33ca5"
+                "rev": "d4a89fb50829093a09d45ad11d691ff35e7afb9d"
             },
             "path": "meta-flutter"
         }

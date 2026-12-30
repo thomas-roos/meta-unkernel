@@ -121,7 +121,7 @@ form.onsubmit = (e) => {
   e.preventDefault();
   form.querySelector("button[type=submit]").disabled = true;
   document.getElementById("rebootBtn").disabled = false;
-  boot();
+  boot().catch((e) => { status.textContent = `Not started: ${e.message}`; throw e; });
 };
 document.getElementById("rebootBtn").onclick = () => again(false);
 document.getElementById("resetBtn").onclick = () => again(true);
@@ -290,7 +290,11 @@ async function boot() {
     // The SDK keeps a disk in the database "kwdisk:<name>-v1" (dataDiskStore()).
     if (last && last !== name) indexedDB.deleteDatabase(`kwdisk:${last}-v1`);
     if (!size) localStorage.setItem("meta-unkernel-disk", name);
-    if (form.reset.checked) await resetDataDisk({ name, backend });
+    if (form.reset.checked) {
+      status.textContent = "Emptying the old disk, which takes minutes if there was a lot on it...";
+      await resetDataDisk({ name, backend });
+      status.textContent = "Loading the kernel...";
+    }
     form.reset.checked = false;  // Reboot keeps the disk
     // Without it the browser may drop the disk when storage runs low.
     await navigator.storage?.persist?.();
