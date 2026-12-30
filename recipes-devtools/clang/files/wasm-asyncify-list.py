@@ -24,7 +24,13 @@ NEVER = re.compile(
     r"__stdio_.*|__fwritex|__overflow|__uflow|__toread|__towrite|"
     r"fopen(cookie)?|fdopen|fclose|(__)?fseeko?(_unlocked)?|"
     r"(fflush|fread|fwrite|f?put[cs]|f?get[cs]|putchar|getchar)(_unlocked)?|getdelim|getline")
-NAME = r'\$(?:"[^"]*"|[^\s()]+)'
+NAME = r'\$(?:"(?:\\.|[^"\\])*"|[^\s()]+)'
+
+
+def plain(name):
+    """The name as the module has it: the text quotes those of C++."""
+    name = name[1:]
+    return re.sub(r"\\(.)", r"\1", name[1:-1]) if name.startswith('"') else name
 
 
 def signature(text):
@@ -57,14 +63,14 @@ def main(lines):
     found, todo = set(), list(callers[unwind])
     while todo:
         f = todo.pop()
-        if f in found or NEVER.fullmatch(f[1:]):
+        if f in found or NEVER.fullmatch(plain(f)):
             continue
         found.add(f)
         todo += callers[f]
         if f in pointed:
             todo += callers_by_type[functions[f]]
     for f in sorted(found):
-        print(f[1:])
+        print(plain(f))
 
 
 main(sys.stdin)
