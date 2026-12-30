@@ -48,10 +48,14 @@ index a0841be..eb400aa 100644
  {
  }
 diff --git a/arch/wasm/kernel/kwprog.c b/arch/wasm/kernel/kwprog.c
-index c0d7da4..8a7a1c6 100644
+index c0d7da4..7485bc3 100644
 --- a/arch/wasm/kernel/kwprog.c
 +++ b/arch/wasm/kernel/kwprog.c
-@@ -93,6 +93,7 @@
+@@ -90,9 +90,11 @@
+ #include <linux/init.h>
+ #include <linux/interrupt.h>
+ #include <linux/irq-entry-common.h>
++#include <linux/kernel_stat.h>
  #include <linux/kref.h>
  #include <linux/ktime.h>
  #include <linux/kw_park.h>
@@ -59,7 +63,15 @@ index c0d7da4..8a7a1c6 100644
  #include <linux/miscdevice.h>
  #include <linux/mm.h>
  #include <linux/mman.h>
-@@ -127,6 +128,7 @@
+@@ -101,6 +103,7 @@
+ #include <linux/nsproxy.h>
+ #include <linux/ptrace.h>
+ #include <linux/pvclock_gtod.h>
++#include <linux/sched/cputime.h>
+ #include <linux/sched/signal.h>
+ #include <linux/sched/stat.h>
+ #include <linux/sched/task.h>
+@@ -127,6 +130,7 @@
  #define KW_PROG_WINDOW_MIN	SZ_128K
  #define KW_PROG_WINDOW_DEFAULT	SZ_256K
  #define KW_PROG_WINDOW_MAX	SZ_4M
@@ -67,7 +79,7 @@ index c0d7da4..8a7a1c6 100644
  
  /* A module file as kwwasi names one to the host: if this is the same, so are its bytes. */
  struct kw_prog_identity {
-@@ -271,6 +273,7 @@ static_assert(offsetof(struct kw_prog_chan, state) == 136);
+@@ -271,6 +275,7 @@ static_assert(offsetof(struct kw_prog_chan, state) == 136);
  static_assert(offsetof(struct kw_prog_chan, calls) == 176);
  #define KW_PROG_LINKED		1
  #define KW_PROG_EXITED		2	/* its last call is posted, or about to be */
@@ -75,7 +87,7 @@ index c0d7da4..8a7a1c6 100644
  #define KW_PROG_DEAD		3	/* KW_PROG_DIED, if a call is under way */
  /*
   * Start program @id in a thread of the host's that has the kernel's memory,
-@@ -302,6 +305,7 @@ struct kw_prog {
+@@ -302,6 +307,7 @@ struct kw_prog {
  	struct work_struct free;
  	unsigned int order;	/* of the window */
  	struct page *window;
@@ -83,7 +95,7 @@ index c0d7da4..8a7a1c6 100644
  	unsigned long uaddr;	/* of the window in the process, 0: LOAD failed */
  	/* From KWPROG_IOC_RUN on. */
  	bool lost;		/* its host was that of the machine before a restore */
-@@ -316,6 +320,10 @@ struct kw_prog {
+@@ -316,6 +322,10 @@ struct kw_prog {
  	u32 spin;
  	u32 spin_skip;
  	u32 spin_penalty;
@@ -94,7 +106,7 @@ index c0d7da4..8a7a1c6 100644
  	unsigned long pc;	/* where the arm64 code entered the program, and its x1 to x8 */
  	u64 regs[8];
  #ifdef CONFIG_SMP
-@@ -337,14 +345,35 @@ static DECLARE_WAIT_QUEUE_HEAD(kw_prog_wait);
+@@ -337,14 +347,35 @@ static DECLARE_WAIT_QUEUE_HEAD(kw_prog_wait);
  /* The programs whose module is on its way to the host or compiled there. */
  static LIST_HEAD(kw_prog_loading);
  static DEFINE_SPINLOCK(kw_prog_loading_lock);
@@ -130,7 +142,7 @@ index c0d7da4..8a7a1c6 100644
  static void kw_prog_end_fn(struct work_struct *work)
  {
  	struct kw_prog *p = container_of(to_delayed_work(work), struct kw_prog, end);
-@@ -372,6 +401,7 @@ static void kw_prog_end(struct kw_prog *p)
+@@ -372,6 +403,7 @@ static void kw_prog_end(struct kw_prog *p)
  	list_del_init(&p->serving);
  	spin_unlock_irqrestore(&kw_prog_serving_lock, flags);
  #ifdef CONFIG_SMP
@@ -138,7 +150,7 @@ index c0d7da4..8a7a1c6 100644
  	kref_get(&p->ref);
  	schedule_delayed_work_on(0, &p->end, 0);
  #else
-@@ -379,6 +409,22 @@ static void kw_prog_end(struct kw_prog *p)
+@@ -379,6 +411,22 @@ static void kw_prog_end(struct kw_prog *p)
  #endif
  }
  
@@ -161,7 +173,7 @@ index c0d7da4..8a7a1c6 100644
  static void kw_prog_free(struct work_struct *work)
  {
  	struct kw_prog *p = container_of(work, struct kw_prog, free);
-@@ -391,8 +437,10 @@ static void kw_prog_release(struct kref *ref)
+@@ -391,8 +439,10 @@ static void kw_prog_release(struct kref *ref)
  {
  	struct kw_prog *p = container_of(ref, struct kw_prog, ref);
  
@@ -174,7 +186,7 @@ index c0d7da4..8a7a1c6 100644
  		put_page(p->window);
  #ifdef CONFIG_SMP
  	free_page((unsigned long)p->chan);
-@@ -430,6 +478,78 @@ static void __noreturn kw_prog_kill(struct pt_regs *regs, int signo)
+@@ -430,6 +480,78 @@ static void __noreturn kw_prog_kill(struct pt_regs *regs, int signo)
  	do_group_exit(signo);
  }
  
@@ -253,7 +265,7 @@ index c0d7da4..8a7a1c6 100644
  /*
   * The calls the shim makes. Not every call can work for a program:
   * execve() and rt_sigreturn() replace a register state that is not running,
-@@ -599,6 +719,24 @@ static void kw_prog_next(struct kw_prog *p, long ret)
+@@ -599,6 +721,24 @@ static void kw_prog_next(struct kw_prog *p, long ret)
  		kw_prog_answer(p, ret);
  }
  
@@ -278,7 +290,28 @@ index c0d7da4..8a7a1c6 100644
  /* Is @p in another state than the task last knew? The task asks this before it sleeps. */
  static bool kw_prog_changed(struct kw_prog *p)
  {
-@@ -677,10 +815,25 @@ static void kw_prog_leave_serving(struct pt_regs *regs, struct kw_prog *p, int e
+@@ -620,6 +760,20 @@ static int kw_prog_sleep(struct kw_prog *p)
+ 	return err;
+ }
+ 
++/*
++ * The program computed for @ns in its worker while the task slept: user time
++ * that no tick saw. times() scales by the run time, so that counts as well.
++ * shortcut: the CPU was idle meanwhile and counts as that too, so what
++ * /proc/stat gives as load is too low; take it off there if that matters.
++ */
++static void kw_prog_account(s64 ns)
++{
++	if (ns <= 0)
++		return;
++	current->se.sum_exec_runtime += ns;
++	account_user_time(current, ns);
++}
++
+ #define KW_PROG_SPIN_PENALTY_MIN	8
+ #define KW_PROG_SPIN_PENALTY_MAX	1024
+ 
+@@ -677,10 +831,25 @@ static void kw_prog_leave_serving(struct pt_regs *regs, struct kw_prog *p, int e
  	kw_prog_put(p);
  }
  
@@ -305,7 +338,7 @@ index c0d7da4..8a7a1c6 100644
  		/* The SVC again: x0 and x8 are set for it (signal.c). */
  		regs->user.pc = p->pc;
  		WRITE_ONCE(p->phase, KW_PROG_TAKEN);
-@@ -704,8 +857,6 @@ void kw_prog_serve(struct pt_regs *regs)
+@@ -704,8 +873,6 @@ void kw_prog_serve(struct pt_regs *regs)
  
  	if (!p->task) {
  		p->task = current;
@@ -314,7 +347,7 @@ index c0d7da4..8a7a1c6 100644
  		/* None of its calls was done: the ioctl fails, with nothing changed. */
  		if (unlikely(p->lost)) {
  			kw_prog_leave_serving(regs, p, -ENOENT);
-@@ -715,9 +866,11 @@ void kw_prog_serve(struct pt_regs *regs)
+@@ -715,9 +882,11 @@ void kw_prog_serve(struct pt_regs *regs)
  		 * Not in the ioctl: that holds its file, perhaps by a reference
  		 * that only an unchanged descriptor table makes safe (fdget()).
  		 */
@@ -329,7 +362,22 @@ index c0d7da4..8a7a1c6 100644
  	}
  	/* It moved on its way out of the call. */
  	if (p->phase == KW_PROG_BEGUN)
-@@ -756,10 +909,35 @@ void kw_prog_serve(struct pt_regs *regs)
+@@ -742,10 +911,14 @@ void kw_prog_serve(struct pt_regs *regs)
+ 		if (p->state == KW_PROG_RUNS) {
+ 			if (kw_prog_spin(p))
+ 				return;
++			/* Without what the scheduler counts itself, on the way to sleep and back. */
++			u64 start = wasm_cpu_clock_get_monotonic() - task_sched_runtime(current);
++
+ 			irqentry_enter_from_user_mode(regs);
+ 			local_irq_enable();
+ 			kw_prog_sleep(p);
+ 			local_irq_disable();
++			kw_prog_account(wasm_cpu_clock_get_monotonic() - task_sched_runtime(current) - start);
+ 			irqentry_exit_to_user_mode(regs);
+ 			return;
+ 		}
+@@ -756,10 +929,35 @@ void kw_prog_serve(struct pt_regs *regs)
  		if (!p->step)
  			kw_prog_take(p);
  		c = &kw_prog_calls_of(p)->call[p->step];
@@ -366,7 +414,7 @@ index c0d7da4..8a7a1c6 100644
  		regs->user.x[8] = c->nr;
  		for (int i = 0; i < ARRAY_SIZE(c->args); i++)
  			regs->user.x[i] = c->args[i];
-@@ -771,8 +949,13 @@ void kw_prog_serve(struct pt_regs *regs)
+@@ -771,8 +969,13 @@ void kw_prog_serve(struct pt_regs *regs)
  
  	kw_charge_entry(cpu);
  	WRITE_ONCE(p->phase, KW_PROG_BEGUN);
@@ -380,7 +428,7 @@ index c0d7da4..8a7a1c6 100644
  	kw_prog_done(regs, p);
  	/* What came meanwhile, while the program goes on. */
  	if (kw_prog_slice_over(cpu))
-@@ -960,6 +1143,14 @@ static int kw_prog_send(struct kw_prog *p, struct file *f)
+@@ -960,6 +1163,14 @@ static int kw_prog_send(struct kw_prog *p, struct file *f)
  		p->status = 0;
  		return 0;
  	}
@@ -395,7 +443,7 @@ index c0d7da4..8a7a1c6 100644
  	p->status = -EINPROGRESS;
  	spin_lock_irq(&kw_prog_loading_lock);
  	list_add_tail(&p->loading, &kw_prog_loading);
-@@ -989,7 +1180,7 @@ static int kw_prog_send(struct kw_prog *p, struct file *f)
+@@ -989,7 +1200,7 @@ static int kw_prog_send(struct kw_prog *p, struct file *f)
  		cond_resched();
  	}
  	kvfree(buf);
@@ -404,7 +452,7 @@ index c0d7da4..8a7a1c6 100644
  }
  
  static int kw_prog_load(struct file *file, struct kw_prog_file *pf,
-@@ -1024,6 +1215,13 @@ static int kw_prog_load(struct file *file, struct kw_prog_file *pf,
+@@ -1024,6 +1235,13 @@ static int kw_prog_load(struct file *file, struct kw_prog_file *pf,
  	p->order = get_order(a->window_len ? max_t(u32, a->window_len, KW_PROG_WINDOW_MIN) :
  			     KW_PROG_WINDOW_DEFAULT);
  	p->window = alloc_pages(GFP_USER | __GFP_ACCOUNT | __GFP_COMP | __GFP_ZERO | __GFP_NOWARN, p->order);
@@ -418,7 +466,7 @@ index c0d7da4..8a7a1c6 100644
  	err = -ENOMEM;
  	if (!p->window)
  		goto err_put;
-@@ -1035,9 +1233,6 @@ static int kw_prog_load(struct file *file, struct kw_prog_file *pf,
+@@ -1035,9 +1253,6 @@ static int kw_prog_load(struct file *file, struct kw_prog_file *pf,
  		goto err_put;
  #endif
  	err = kw_prog_send(p, fd_file(fd));
@@ -428,7 +476,7 @@ index c0d7da4..8a7a1c6 100644
  	spin_lock_irq(&kw_prog_loading_lock);
  	list_del_init(&p->loading);
  	spin_unlock_irq(&kw_prog_loading_lock);
-@@ -1070,7 +1265,7 @@ err_put:
+@@ -1070,7 +1285,7 @@ err_put:
   * Nor may anybody share the descriptors, some of which are closed, or (a
   * vfork() child) the memory, which has the window.
   */
@@ -437,7 +485,7 @@ index c0d7da4..8a7a1c6 100644
  {
  	struct sighand_struct *sighand = current->sighand;
  	bool plain = true;
-@@ -1079,6 +1274,8 @@ static bool kw_prog_plain_process(void)
+@@ -1079,6 +1294,8 @@ static bool kw_prog_plain_process(void)
  	if (!thread_group_empty(current) || refcount_read(&sighand->count) != 1 ||
  	    atomic_read(&current->files->count) != 1 || READ_ONCE(current->vfork_done))
  		return false;
@@ -446,7 +494,7 @@ index c0d7da4..8a7a1c6 100644
  	spin_lock_irq(&sighand->siglock);
  	for (i = 0; i < _NSIG && plain; i++) {
  		__sighandler_t h = sighand->action[i].sa.sa_handler;
-@@ -1089,17 +1286,61 @@ static bool kw_prog_plain_process(void)
+@@ -1089,17 +1306,61 @@ static bool kw_prog_plain_process(void)
  	return plain;
  }
  
@@ -467,7 +515,7 @@ index c0d7da4..8a7a1c6 100644
 +#ifdef CONFIG_SMP
 +/* Program @id is this process's: a thread may share its memory. */
 +static bool kw_prog_own(u32 id)
-+{
+ {
 +	struct kw_prog *q;
 +	bool own = false;
 +
@@ -485,7 +533,7 @@ index c0d7da4..8a7a1c6 100644
 + * to user mode on. @of: as a thread of that program, which begins with @arg.
 + */
 +static int kw_prog_enter(struct kw_prog *p, u32 id, u32 flags, u32 of, u32 arg)
- {
++{
 +	bool upcalls = flags & KWPROG_RUN_UPCALLS;
  	int err;
  
@@ -511,7 +559,7 @@ index c0d7da4..8a7a1c6 100644
  	/* Interrupted, the ioctl starts over, and finds the thread on its way. */
  	if (list_empty(&p->serving)) {
  		p->clock = kw_prog_own_clock();
-@@ -1113,6 +1354,8 @@ static int kw_prog_enter(struct kw_prog *p, u32 id)
+@@ -1113,6 +1374,8 @@ static int kw_prog_enter(struct kw_prog *p, u32 id)
  		list_add_tail(&p->serving, &kw_prog_serving_list);
  		spin_unlock_irq(&kw_prog_serving_lock);
  	}
@@ -520,7 +568,7 @@ index c0d7da4..8a7a1c6 100644
  	if (p->lost) {
  		kw_prog_end(p);
  		return -ENOENT;		/* as if it had been loaded only */
-@@ -1127,11 +1370,24 @@ static int kw_prog_enter(struct kw_prog *p, u32 id)
+@@ -1127,11 +1390,24 @@ static int kw_prog_enter(struct kw_prog *p, u32 id)
  		return err == -ESTALE ? -EIO : err;
  	}
  	p->started = true;
@@ -545,7 +593,7 @@ index c0d7da4..8a7a1c6 100644
  static long kw_prog_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
  {
  	struct kw_prog_file *pf = file->private_data;
-@@ -1157,11 +1413,16 @@ static long kw_prog_ioctl(struct file *file, unsigned int cmd, unsigned long arg
+@@ -1157,11 +1433,16 @@ static long kw_prog_ioctl(struct file *file, unsigned int cmd, unsigned long arg
  	case KWPROG_IOC_RUN:
  		if (copy_from_user(&run, (void __user *)arg, sizeof(run)))
  			return -EFAULT;
@@ -564,7 +612,7 @@ index c0d7da4..8a7a1c6 100644
  		mutex_unlock(&pf->lock);
  		return ret;
  	}
-@@ -1266,9 +1527,12 @@ static int __init kw_prog_init(void)
+@@ -1266,9 +1547,12 @@ static int __init kw_prog_init(void)
  
  	if (wasm_driver_prog_init() < 0)
  		return 0;
@@ -578,7 +626,7 @@ index c0d7da4..8a7a1c6 100644
  #ifdef CONFIG_SMP
  	/* handle_simple_irq() would drop it on one CPU while another handles it. */
  	irq_set_handler(WASM_IRQ_PROG_CALL, handle_percpu_irq);
-@@ -1289,6 +1553,8 @@ err_call_irq:
+@@ -1289,6 +1573,8 @@ err_call_irq:
  	free_irq(WASM_IRQ_PROG_CALL, &kw_prog_serving_list);
  err_irq:
  	free_irq(WASM_IRQ_PROG, &kw_prog_misc);
