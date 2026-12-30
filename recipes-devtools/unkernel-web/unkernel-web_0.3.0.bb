@@ -41,6 +41,7 @@ SRC_URI += "\
     https://registry.npmjs.org/@xterm/addon-fit/-/addon-fit-${XTERM_FIT_VERSION}.tgz;subdir=xterm-fit;name=fit \
     https://registry.npmjs.org/coi-serviceworker/-/coi-serviceworker-${COI_VERSION}.tgz;subdir=coi;name=coi \
     file://index.html \
+    file://0001-js-Ask-again-when-a-Range-request-gets-the-whole-file.patch;patchdir=${UNKERNEL_SRC} \
 "
 SRC_URI[release.sha256sum] = "8171889657a74a951d824f1bc9ab8b0347b3f124aa313a3cf4f6acd64ec75a74"
 SRC_URI[xterm.sha256sum] = "bd954fa721872170188cc5d7e83e88db3c83c9a18a4e8d24c2783d26491f59d2"
