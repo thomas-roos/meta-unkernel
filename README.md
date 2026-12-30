@@ -459,7 +459,8 @@ Measured on a Ryzen 9 9900X that was busy with other builds (2026-12-29 and
 | `core-image-minimal` from an empty disk, 8 CPUs, CLI | 10 min 27 s |
 | The package `hello` from an empty disk, 16 CPUs, Chrome | 6 min 20 s |
 | `unkernel-image-hello` from an empty disk, 16 CPUs, Chrome | 13 min 59 s |
-| Boot of that image in a second tab, 2 CPUs | 5.7 s |
+| The same image again after a change to `hello.c` | 3 min 54 s |
+| Boot of that image in a second tab, 2 CPUs | 0.7 s to 5.7 s |
 
 Only BitBake's Python is WebAssembly. The other programs of the image and of the
 build, the compiler included, are aarch64. For the package `hello` the compiler

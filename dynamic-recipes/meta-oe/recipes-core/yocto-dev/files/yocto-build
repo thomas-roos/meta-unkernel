@@ -52,6 +52,8 @@ RM_WORK_EXCLUDE = "hello"
 SANITY_TESTED_DISTROS:forcevariable = ""
 # The page that boots it is there already.
 EXTRA_IMAGEDEPENDS:remove = "unkernel-web:do_deploy"
+# The page boots erofs. The machine asks for ext4 too.
+IMAGE_FSTYPES:forcevariable = "erofs"
 # The mirror's mkfs.erofs has no zstd, which the machine asks for.
 EXTRA_IMAGECMD:erofs:forcevariable = "-zlz4hc -C65536 -L kwroot"
 CONF
