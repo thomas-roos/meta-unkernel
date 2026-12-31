@@ -18,6 +18,18 @@ SRC_URI += "\
     ${BUSYBOX_STATIC_URL};name=busybox;unpack=0 \
     file://config \
     file://0002-wasm-kwprog-programs-for-Linux.patch \
+    file://0004-wasm-kwprog-start-programs-in-the-kernel.patch \
+"
+# Measured with programs in WebAssembly only.
+SRC_URI:append:wasm32 = " \
+    file://0006-sched-fair-start-a-child-on-an-idle-CPU-if-there-is-one.patch \
+    file://0007-wasm-kwprog-system-calls-in-the-program-s-own-thread.patch \
+    file://0009-wasm-kwprog-shared-mappings.patch \
+    file://0011-wasm-kwprog-a-signal-that-stays-pending.patch \
+    file://0012-wasm-kwprog-shared-memory-that-stays-mapped.patch \
+    file://0013-input-32-bit-words-for-programs-in-WebAssembly.patch \
+    file://0014-sys-uname-for-programs-in-WebAssembly.patch \
+    file://0015-wasm-kwprog-programs-of-up-to-128-MiB.patch \
 "
 SRC_URI[linux.sha256sum] = "59e4a4492710120c2bbbb4308a230137d40e5c3addfda656ef443153f02c5db6"
 # The base initramfs's busybox: guest/base/pins.sh at UNKERNEL_SRCREV (its
@@ -38,6 +50,11 @@ UNKERNEL_KERNEL_FRAGMENTS ??= ""
 UNKERNEL_MAKE_ARGS ??= ""
 # kwemu's build options: the JIT tier; e.g. -Dlib-optimize=ReleaseSmall.
 UNKERNEL_KWEMU_ARGS ?= "-Dkwemu-jit=true"
+# "0": without kwemu, the translator for aarch64 and x86 programs. For systems
+# whose programs are all WebAssembly; needs kwprog.binfmt=1 on the command line.
+UNKERNEL_KWEMU ?= "1"
+# Without kwemu the kernel starts the programs itself.
+UNKERNEL_CMDLINE ?= "${@"" if d.getVar("UNKERNEL_KWEMU") == "1" else "kwprog.binfmt=1 kwprog.lend=1"}"
 # wasm-opt's: -g keeps the function names (for profiles and traces).
 UNKERNEL_WASM_OPT ?= "-g -O2"
 # "0": no base initramfs or data disk in unkernel.wasm: it is the kernel
@@ -47,6 +64,7 @@ UNKERNEL_BASE ?= "1"
 DEPENDS += "unkernel-llvm-native zig-bin-native nodejs-bin-native binaryen-native \
            bc-native bison-native flex-native openssl-native elfutils-native zlib-native \
            e2fsprogs-native"
+DEPENDS += "${@"busybox kwbox" if d.getVar("UNKERNEL_KWEMU") != "1" and d.getVar("UNKERNEL_BASE") == "1" else ""}"
 # nooelint: oelint.vars.valuequoted - bitbake master reads it as a boolean
 INHIBIT_DEFAULT_DEPS = True
 
@@ -79,7 +97,7 @@ kw_make() {
 		LLVM=${UNKERNEL_SRC}/kernel/tools/fake-llvm/ REAL_LLVM=${B}/toolchain/ \
 		CROSS_COMPILE=wasm64-unknown-unknown- \
 		HOSTCC="${BUILD_CC} ${BUILD_CFLAGS} ${BUILD_LDFLAGS}" HOSTLD="${BUILD_LD}" HOSTAR="${BUILD_AR}" \
-		KWEMU=${B}/kwemu/lib/libkwemu.a \
+		KWEMU=${@"${B}/kwemu/lib/libkwemu.a" if d.getVar("UNKERNEL_KWEMU") == "1" else ""} \
 		${UNKERNEL_MAKE_ARGS} "$@"
 }
 
@@ -101,7 +119,8 @@ kw_config() {
 
 # "1": also build the SMP kernel (kw_smp.config, kwemu with atomics) and
 # bundle it as the UP->SMP patch, so `unkernel --cpus N` runs N CPUs.
-# ponytail: doubles the kernel compile; "0" for UP only.
+# ponytail: doubles the kernel compile; "0" for UP only. "only": just the
+# configuration of UNKERNEL_KERNEL_FRAGMENTS, which sets CONFIG_SMP.
 UNKERNEL_SMP ?= "1"
 
 do_configure() {
@@ -118,6 +137,28 @@ do_configure() {
 	fi
 }
 
+# The base initramfs again, with busybox and kwbox as WebAssembly: the only two
+# programs in it, which upstream's build makes for aarch64.
+kw_base_wasm() {
+	stage=${B}/kw/initramfs/base-root
+	install -m 0755 ${RECIPE_SYSROOT}${base_bindir}/busybox.nosuid $stage/bin/busybox
+	install -m 0755 ${RECIPE_SYSROOT}${bindir}/kwbox $stage/kw/layer/usr/bin/kwbox
+	# The applets that this busybox has.
+	find $stage/bin -type l -delete
+	sed 's,.*/,,' ${RECIPE_SYSROOT}${sysconfdir}/busybox.links.nosuid | sort -u | while read -r a; do
+		[ "$a" = busybox ] || ln -s busybox "$stage/bin/$a"
+	done
+	for a in sh mount umount pivot_root chroot dd tr init sed awk mountpoint udhcpc ip du sysctl hostname kill \
+		sleep head printf uname poweroff reboot halt mkswap swapon; do
+		[ -L "$stage/bin/$a" ] || bbfatal "busybox has no $a, which unkernel's base needs"
+	done
+	id=$(tar -C $stage --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+		--exclude=./kw/layer/usr/lib/kw-base -cf - . | sha256sum | cut -c1-16)
+	echo "base-$id" > $stage/kw/layer/usr/lib/kw-base
+	python3 ${UNKERNEL_SRC}/guest/tools/mkcpio.py $stage ${B}/kw/initramfs/base.cpio \
+		--node dev/console:c:5:1:600 --node dev/null:c:1:3:666
+}
+
 do_compile() {
 	unset CFLAGS CPPFLAGS CXXFLAGS LDFLAGS
 	# Both kernels get the same stamps: the bundle requires their banners to
@@ -128,13 +169,21 @@ do_compile() {
 	export KBUILD_BUILD_VERSION=1
 	# kwemu, as kernel/build.sh kwemu_obj (with the JIT tier; atomics for SMP).
 	export ZIG_GLOBAL_CACHE_DIR=${B}/zig-global-cache ZIG_LOCAL_CACHE_DIR=${B}/zig-cache
-	(cd ${UNKERNEL_SRC} && zig build ${UNKERNEL_KWEMU_ARGS} --prefix ${B}/kwemu)
+	if [ "${UNKERNEL_KWEMU}" = 1 ]; then
+		atomics=""
+		[ "${UNKERNEL_SMP}" != only ] || atomics="-Dkwemu-atomics=true"
+		(cd ${UNKERNEL_SRC} && zig build ${UNKERNEL_KWEMU_ARGS} $atomics --prefix ${B}/kwemu)
+	fi
 	kw_make vmlinux
 	wasm-opt ${B}/vmlinux --memory64-lowering --table64-lowering ${UNKERNEL_WASM_OPT} -o ${B}/vmlinux32.wasm
 	smp=""
 	if [ "${UNKERNEL_SMP}" = 1 ]; then
-		(cd ${UNKERNEL_SRC} && zig build ${UNKERNEL_KWEMU_ARGS} -Dkwemu-atomics=true --prefix ${B}/kwemu-smp)
-		kw_make O=${B}/smp KWEMU=${B}/kwemu-smp/lib/libkwemu.a vmlinux
+		kwemu=""
+		if [ "${UNKERNEL_KWEMU}" = 1 ]; then
+			(cd ${UNKERNEL_SRC} && zig build ${UNKERNEL_KWEMU_ARGS} -Dkwemu-atomics=true --prefix ${B}/kwemu-smp)
+			kwemu=${B}/kwemu-smp/lib/libkwemu.a
+		fi
+		kw_make O=${B}/smp KWEMU=$kwemu vmlinux
 		wasm-opt ${B}/smp/vmlinux --memory64-lowering --table64-lowering ${UNKERNEL_WASM_OPT} -o ${B}/smp/vmlinux32.wasm
 		smp="--smp ${B}/smp/vmlinux32.wasm --smp-patch ${B}/smp/up.kwpatch"
 	fi
@@ -149,8 +198,9 @@ do_compile() {
 	install -D -m 0644 ${UNPACKDIR}/${BUSYBOX_STATIC_APK} ${UNKERNEL_SRC}/vendor/downloads/${BUSYBOX_STATIC_APK}
 	JOBS=1 KW_BUILD=${B}/kw ${UNKERNEL_SRC}/kernel/build.sh datadisk
 	KW_BUILD=${B}/kw KW_RELEASE=1 KW_VK=0 KW_VA=0 ${UNKERNEL_SRC}/guest/base/build.sh
+	[ "${UNKERNEL_KWEMU}" = 1 ] || kw_base_wasm
 	node ${UNKERNEL_SRC}/kernel/tools/bundle.mjs ${B}/vmlinux32.wasm ${B}/kw/initramfs/base.cpio \
-		-o ${B}/unkernel.wasm --cmdline "console=hvc0 rdinit=/init" --no-gzip \
+		-o ${B}/unkernel.wasm --cmdline "console=hvc0 rdinit=/init ${UNKERNEL_CMDLINE}" --no-gzip \
 		--datadisk ${B}/kw/disk/kwdata.kwsparse.gz $smp
 }
 

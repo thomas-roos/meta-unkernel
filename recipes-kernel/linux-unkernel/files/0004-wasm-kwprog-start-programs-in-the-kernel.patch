@@ -1,0 +1,1275 @@
+wasm: kwprog: start WebAssembly programs in the kernel
+
+A module in Linux's own ABI (kwprog's imports, no WASI) was started by an
+aarch64 program, kwwasi, through binfmt_misc: it read the file, gave it to
+/dev/kwprog and did for it what needs a process around the program (fork,
+execve, spawn, threads, signal handlers, descriptors in messages). So each
+such process carried an aarch64 program and its translator's state.
+
+With kwprog.binfmt=1 the kernel loads the module itself and does all that.
+A shell takes 0.4 MB instead of 1.7 to 2.1, a fork 0.45 ms instead of 0.7,
+and a system whose programs are all WebAssembly needs no translator.
+
+Off by default, and only in the kernel for several CPUs: the program's
+thread waits on the kernel's memory, which it shares only there.
+
+Not done: programs under a seccomp filter cannot start others.
+
+Upstream-Status: Pending
+---
+--- a/arch/wasm/include/asm/kwprog.h
++++ b/arch/wasm/include/asm/kwprog.h
+@@ -22,6 +22,8 @@
+ }
+ /* execve(): the program ends with the old image. False: it must not go on at all. */
+ bool kw_prog_exec(void);
++/* A signal with a handler: noted for @current's program, if there is no arm64 code that could handle it. */
++bool kw_prog_signal(int sig);
+ 
+ /*
+  * user_mode_loop(), interrupts disabled: one step for @current's program:
+@@ -39,6 +41,11 @@
+ 	return true;
+ }
+ 
++static inline bool kw_prog_signal(int sig)
++{
++	return false;
++}
++
+ static inline void kw_prog_serve(struct pt_regs *regs)
+ {
+ }
+--- a/arch/wasm/kernel/kwprog.c
++++ b/arch/wasm/kernel/kwprog.c
+@@ -84,6 +84,8 @@
+  *    then (kw_prog_end()).
+  */
+ 
++#include <linux/anon_inodes.h>
++#include <linux/binfmts.h>
+ #include <linux/fdtable.h>
+ #include <linux/file.h>
+ #include <linux/fs.h>
+@@ -96,6 +98,7 @@
+ #include <linux/kw_park.h>
+ #include <linux/mempool.h>
+ #include <linux/miscdevice.h>
++#include <linux/moduleparam.h>
+ #include <linux/mm.h>
+ #include <linux/mman.h>
+ #include <linux/mutex.h>
+@@ -109,12 +112,14 @@
+ #include <linux/sched/task.h>
+ #include <linux/sizes.h>
+ #include <linux/slab.h>
++#include <linux/socket.h>
+ #include <linux/stat.h>
+ #include <linux/syscalls.h>
+ #include <linux/time_namespace.h>
+ #include <linux/timekeeper_internal.h>
+ #include <linux/uaccess.h>
+ #include <linux/wait.h>
++#include <uapi/linux/wait.h>
+ #include <linux/workqueue.h>
+ #include <uapi/asm-generic/ioctls.h>
+ #include <uapi/linux/kwprog.h>
+@@ -122,6 +127,7 @@
+ #include <asm/kw_emu.h>
+ #include <asm/kwcpu.h>
+ #include <asm/kwprog.h>
++#include <asm/syscall.h>
+ #include <asm/time.h>
+ #include <asm/wasm.h>
+ 
+@@ -325,6 +331,16 @@
+ 	bool upcalls;		/* KWPROG_RUN_UPCALLS */
+ 	bool up;		/* the carrier does the program's call */
+ 	bool thread;		/* KWPROG_RUN_THREAD */
++	bool alone;		/* execve() began it: there is no arm64 code to go back to */
++	bool root_closed;	/* @alone: the program gave WASI's "/" back, which was never there */
++	int spawn_err;		/* @alone: why the child of kw_prog_spawn() did not start */
++	struct kw_prog *of;	/* @alone: a thread's program, with a reference */
++	atomic64_t signals;	/* @alone: those that came, and the program has not taken; its threads look here */
++	bool ticked;		/* @alone: this thread's timer (KW_PROG_SIGTIMER) */
++	/* @alone: where the answer to the request is made, its length (0: not a request), and where it goes, in the window. */
++	u32 body, body_len, body_to;
++	/* @alone: recvmsg(): the header, and the name, data and control with their sizes, in the window. */
++	u32 msg, msg_at[3], msg_len[3];
+ 	bool interrupted;	/* this call may not wait: kw_prog_interrupted() */
+ 	unsigned long pc;	/* where the arm64 code entered the program, and its x1 to x8 */
+ 	u64 regs[8];
+@@ -360,6 +376,13 @@
+ 
+ static void kw_prog_put(struct kw_prog *p);
+ static void kw_prog_answer(struct kw_prog *p, long ret);
++static struct kw_prog *kw_prog_new(struct file *f, u32 window_len);
++static int kw_prog_start(struct kw_prog *p);
++static void kw_prog_place(struct kw_prog *p);
++#ifdef CONFIG_SMP
++static struct file *kw_prog_getfile(struct kw_prog *p);
++static int kw_prog_map(struct kw_prog *p, struct file *file);
++#endif
+ 
+ #ifdef CONFIG_SMP
+ /*
+@@ -427,11 +450,15 @@
+ 	__free_pages(window, get_order(KW_PROG_WINDOW_DEFAULT));
+ }
+ 
++static void kw_prog_put(struct kw_prog *p);
++
+ static void kw_prog_free(struct work_struct *work)
+ {
+ 	struct kw_prog *p = container_of(work, struct kw_prog, free);
+ 
+ 	wasm_prog_free(p->id);
++	if (p->of)
++		kw_prog_put(p->of);
+ 	kfree(p);
+ }
+ 
+@@ -824,6 +851,11 @@
+ /* Back to the arm64 code that entered program @p, as if the ioctl returned @err. */
+ static void kw_prog_leave_serving(struct pt_regs *regs, struct kw_prog *p, int err)
+ {
++	if (p->alone) {
++		pr_warn_ratelimited("kwprog: %s[%d]: the host has no such program (%d)\n",
++				    current->comm, task_pid_nr(current), err);
++		kw_prog_kill(regs, SIGKILL);
++	}
+ 	memcpy(&regs->user.x[1], p->regs, sizeof(p->regs));
+ 	regs->user.x[0] = err;
+ 	current->thread.prog = NULL;
+@@ -840,6 +872,49 @@
+ 	WRITE_ONCE(a->interrupt, 0);
+ }
+ 
++/* recvmsg() wrote less than there was room for: put its parts together, and what the header says behind them. */
++static u32 kw_prog_received(struct kw_prog *p, u8 *w, u32 at, u32 got)
++{
++	struct user_msghdr m;
++	u32 n[3];
++
++	memcpy(&m, w + p->msg, sizeof(m));
++	n[0] = m.msg_namelen;
++	n[1] = got;
++	n[2] = m.msg_controllen;
++	for (int i = 0; i < 3; i++) {
++		u32 len = min(n[i], p->msg_len[i]);
++
++		if (!p->msg_at[i])
++			continue;
++		memmove(w + at + 4, w + p->msg_at[i], len);
++		put_unaligned(len, (u32 *)(w + at));
++		at += 4 + len;
++	}
++	put_unaligned(12, (u32 *)(w + at));
++	put_unaligned(n[0], (u32 *)(w + at + 4));
++	put_unaligned(n[2], (u32 *)(w + at + 8));
++	put_unaligned(m.msg_flags, (u32 *)(w + at + 12));
++	return at + 16;
++}
++
++/* What a request's system call returned, as the program expects it: u32 0, s64, and the buffers behind it. */
++static long kw_prog_body(struct kw_prog *p, long ret)
++{
++	u8 *w = page_address(p->window);
++	u32 len = p->body_len;
++
++	p->body_len = 0;
++	if (!len || IS_ERR_VALUE(ret))
++		return ret;
++	if (p->msg)
++		len = kw_prog_received(p, w, p->body + 12, ret) - p->body;
++	put_unaligned(0, (u32 *)(w + p->body));
++	put_unaligned((s64)ret, (s64 *)(w + p->body + 4));
++	memmove(w + p->body_to, w + p->body, len);
++	return len;
++}
++
+ /* The call that was begun is done. */
+ static void kw_prog_done(struct pt_regs *regs, struct kw_prog *p)
+ {
+@@ -848,17 +923,649 @@
+ 		regs->user.pc = p->pc;
+ 		kw_prog_heard(p);
+ 		WRITE_ONCE(p->phase, KW_PROG_IDLE);
+-		kw_prog_next(p, -EINTR);
++		kw_prog_next(p, kw_prog_body(p, -EINTR));
+ 	} else if (regs->user.pc == p->pc - 4) {
+ 		/* The SVC again: x0 and x8 are set for it (signal.c). */
+ 		regs->user.pc = p->pc;
+ 		WRITE_ONCE(p->phase, KW_PROG_TAKEN);
+ 	} else if (likely(regs->user.pc == p->pc)) {
+ 		WRITE_ONCE(p->phase, KW_PROG_IDLE);
+-		kw_prog_next(p, regs->user.x[0]);
++		kw_prog_next(p, kw_prog_body(p, regs->user.x[0]));
+ 	}
+ }
+ 
++#ifdef CONFIG_SMP
++/*
++ * What a program that execve() began asks for (KWPROG_UPCALL), which kwwasi
++ * does for others. A request is in the window: u32 op, u32 length, and what
++ * R_* in kwwasi.c says; the answer takes its place: u32 errno, and the
++ * result. As the window is the process's memory too, system calls take the
++ * strings and buffers from there; the pointers to them go behind the request.
++ */
++#define KW_PROG_R_SYSCALL	45
++#define KW_PROG_R_SPAWN_PROC	46
++#define KW_PROG_R_SIGACTION	47
++#define KW_PROG_R_SIGTAKE	48
++#define KW_PROG_R_HAS_SYSCALL	50
++#define KW_PROG_R_THREAD	51
++
++/* A thread's own, of the C library's: its timer, and one that only ends a call that waits. */
++#define KW_PROG_SIGTIMER	32
++#define KW_PROG_SIGWAKE		33
++
++#define KW_PROG_ARG_IN		1
++#define KW_PROG_ARG_OUT		2
++
++#define KW_PROG_SPAWN_SETSID	2
++#define KW_PROG_SPAWN_SETPGROUP	4
++#define KW_PROG_SPAWN_INHERIT	64
++
++/* A request that is being read. The first error stays, and everything after it is 0. */
++struct kw_prog_request {
++	unsigned long at, end;	/* what is not read yet */
++	unsigned long room, limit;	/* free, up to the window's end */
++	int err;
++};
++
++static void kw_prog_read(struct kw_prog_request *r, void *to, u32 len)
++{
++	if (!r->err && r->end - r->at < len)
++		r->err = -EINVAL;
++	if (!r->err && copy_from_user(to, (void __user *)r->at, len))
++		r->err = -EFAULT;
++	if (r->err)
++		memset(to, 0, len);
++	else
++		r->at += len;
++}
++
++static u32 kw_prog_u32(struct kw_prog_request *r)
++{
++	u32 v;
++
++	kw_prog_read(r, &v, sizeof(v));
++	return v;
++}
++
++static u64 kw_prog_u64(struct kw_prog_request *r)
++{
++	u64 v;
++
++	kw_prog_read(r, &v, sizeof(v));
++	return v;
++}
++
++/* The next @len bytes, where they are. What takes a string ends it by itself at the end of the window. */
++static unsigned long kw_prog_bytes(struct kw_prog_request *r, u32 len)
++{
++	unsigned long at = r->at;
++
++	if (!r->err && r->end - r->at < len)
++		r->err = -EINVAL;
++	if (r->err)
++		return 0;
++	r->at += len;
++	return at;
++}
++
++static unsigned long kw_prog_string(struct kw_prog_request *r)
++{
++	return kw_prog_bytes(r, kw_prog_u32(r));
++}
++
++/* @len bytes behind the request. */
++static unsigned long kw_prog_room(struct kw_prog_request *r, u32 len)
++{
++	unsigned long at = r->room;
++
++	if (!r->err && r->limit - r->room < len)
++		r->err = -E2BIG;
++	if (r->err)
++		return 0;
++	r->room += len;
++	return at;
++}
++
++static void kw_prog_pointer(struct kw_prog_request *r, u64 v)
++{
++	unsigned long at = kw_prog_room(r, sizeof(v));
++
++	if (!r->err && put_user(v, (u64 __user *)at))
++		r->err = -EFAULT;
++}
++
++/* An argv or envp of @n strings, each with its length. */
++static unsigned long kw_prog_vector(struct kw_prog_request *r)
++{
++	unsigned long v = r->room = ALIGN(r->room, 8);
++
++	for (u32 n = kw_prog_u32(r); n && !r->err; n--)
++		kw_prog_pointer(r, kw_prog_string(r));
++	kw_prog_pointer(r, 0);
++	return v;
++}
++
++/* One of the strings in @len bytes, one after the other. */
++static unsigned long kw_prog_split(struct kw_prog_request *r, unsigned long at, u32 len)
++{
++	unsigned long v = r->room = ALIGN(r->room, 8);
++
++	while (len && !r->err) {
++		long n = strnlen_user((char __user *)at, len);
++
++		if (n <= 0 || n > len) {
++			r->err = -EFAULT;
++			break;
++		}
++		kw_prog_pointer(r, at);
++		at += n;
++		len -= n;
++	}
++	kw_prog_pointer(r, 0);
++	return v;
++}
++
++/* The request in @p's window; its op. */
++static u32 kw_prog_request(struct kw_prog *p, struct kw_prog_request *r)
++{
++	struct kwprog_args *a = page_address(p->window);
++	u32 size = PAGE_SIZE << p->order, len, op;
++
++	/* prog-worker.ts says there where its part of the window begins. */
++	p->body_to = READ_ONCE(a->reserved);
++	*r = (struct kw_prog_request){ .limit = p->uaddr + size };
++	if (p->body_to > size - KW_PROG_WINDOW_MIN / 2) {
++		r->err = -EINVAL;
++		return 0;
++	}
++	r->at = p->uaddr + p->body_to;
++	r->end = r->at + 8;
++	op = kw_prog_u32(r);
++	len = kw_prog_u32(r);
++	if (!r->err && len > r->limit - r->at)
++		r->err = -EINVAL;
++	r->end = r->at + (r->err ? 0 : len);
++	r->room = ALIGN(r->end, 8);
++	return op;
++}
++
++/* A system call that current makes from here, with pointers of the process's. */
++static noinline long kw_prog_sys(long nr, u64 a, u64 b, u64 c, u64 d, u64 e)
++{
++	struct pt_regs regs = {};
++
++	regs.user.x[0] = regs.orig_x0 = a;
++	regs.user.x[1] = b;
++	regs.user.x[2] = c;
++	regs.user.x[3] = d;
++	regs.user.x[4] = e;
++	regs.user.x[8] = nr;
++	return ((syscall_t)sys_call_table[nr])(&regs);
++}
++
++/*
++ * fork() of the C library: the program again, whose environment is only the
++ * pipe from which it gets this one's memory (musl's src/setjmp/wasm32). It
++ * need not know its own file, which may be gone or out of reach.
++ */
++static bool kw_prog_forks(unsigned long envp)
++{
++	char v[10];
++	u64 at[2];
++
++	return !copy_from_user(at, (void __user *)envp, sizeof(at)) && at[0] && !at[1] &&
++	       !copy_from_user(v, (void __user *)(unsigned long)at[0], sizeof(v)) &&
++	       !memcmp(v, "WASI_FORK=", sizeof(v));
++}
++
++static int kw_prog_exec_self(struct kw_prog_request *r, unsigned long argv, unsigned long envp)
++{
++	struct file *exe = get_task_exe_file(current);
++	char comm[TASK_COMM_LEN];
++	unsigned long none = kw_prog_room(r, 1);
++	int fd, err;
++
++	if (!exe)
++		return -ENOENT;
++	if (r->err || put_user(0, (char __user *)none)) {
++		fput(exe);
++		return r->err ?: -EFAULT;
++	}
++	fd = get_unused_fd_flags(O_CLOEXEC);
++	if (fd < 0) {
++		fput(exe);
++		return fd;
++	}
++	fd_install(fd, exe);
++	get_task_comm(comm, current);
++	err = kw_prog_sys(__NR_execveat, fd, none, argv, envp, AT_EMPTY_PATH);
++	if (!err)
++		set_task_comm(current, comm);
++	return err;
++}
++
++/* The child of kw_prog_spawn(), in the memory of its parent, which waits: become the program that the request names. */
++static int kw_prog_become(struct kw_prog *p)
++{
++	unsigned long path, cwd, argv, envp;
++	struct kw_prog_request r;
++	u32 flags, pgroup, len;
++	u64 mask, dfl;
++	sigset_t set;
++	long err;
++
++	kw_prog_request(p, &r);
++	flags = kw_prog_u32(&r);
++	pgroup = kw_prog_u32(&r);
++	mask = kw_prog_u64(&r);
++	dfl = kw_prog_u64(&r);
++	path = kw_prog_string(&r);
++	len = kw_prog_u32(&r);
++	cwd = kw_prog_bytes(&r, len);
++	argv = kw_prog_vector(&r);
++	envp = kw_prog_vector(&r);
++	/* shortcut: no search in $PATH and no other ids, as our C library asks for neither. */
++	if (flags & ~(KW_PROG_SPAWN_SETSID | KW_PROG_SPAWN_SETPGROUP | KW_PROG_SPAWN_INHERIT))
++		return -EINVAL;
++	if (flags & KW_PROG_SPAWN_INHERIT)
++		envp = kw_prog_split(&r, current->mm->env_start, current->mm->env_end - current->mm->env_start);
++	if (r.err)
++		return r.err;
++
++	if (flags & KW_PROG_SPAWN_SETSID) {
++		err = kw_prog_sys(__NR_setsid, 0, 0, 0, 0, 0);
++		if (err < 0)
++			return err;
++	}
++	if (flags & KW_PROG_SPAWN_SETPGROUP) {
++		err = kw_prog_sys(__NR_setpgid, 0, pgroup, 0, 0, 0);
++		if (err)
++			return err;
++	}
++	for (int sig = 1; sig <= _NSIG; sig++) {
++		struct k_sigaction act = { .sa.sa_handler = SIG_DFL };
++
++		if (dfl & BIT_ULL(sig - 1))
++			do_sigaction(sig, &act, NULL);
++	}
++	if (len > 1) {
++		err = kw_prog_sys(__NR_chdir, cwd, 0, 0, 0, 0);
++		if (err)
++			return err;
++	}
++	for (u32 n = kw_prog_u32(&r); n && !r.err; n--) {
++		u32 op = kw_prog_u32(&r), fd = kw_prog_u32(&r), arg = kw_prog_u32(&r), mode = kw_prog_u32(&r);
++		unsigned long file = kw_prog_string(&r);
++
++		if (r.err)
++			break;
++		switch (op) {
++		case 1:
++			/* dup2(), which makes a descriptor stay that is put onto itself. */
++			err = arg == fd ? kw_prog_sys(__NR_fcntl, fd, F_SETFD, 0, 0, 0) :
++					  kw_prog_sys(__NR_dup3, arg, fd, 0, 0, 0);
++			break;
++		case 2:
++			kw_prog_sys(__NR_close, fd, 0, 0, 0, 0);
++			err = 0;
++			break;
++		case 3:
++			err = kw_prog_sys(__NR_openat, AT_FDCWD, file, arg, mode, 0);
++			if (err >= 0 && err != fd) {
++				long opened = err;
++
++				err = kw_prog_sys(__NR_dup3, opened, fd, 0, 0, 0);
++				kw_prog_sys(__NR_close, opened, 0, 0, 0, 0);
++			}
++			break;
++		default:
++			err = -EINVAL;
++		}
++		if (err < 0)
++			return err;
++	}
++	if (r.err)
++		return r.err;
++	/* Last: until then a signal would find the parent's. */
++	memcpy(&set, &mask, sizeof(set));
++	set_current_blocked(&set);
++	return kw_prog_forks(envp) ? kw_prog_exec_self(&r, argv, envp) :
++				     kw_prog_sys(__NR_execve, path, argv, envp, 0, 0);
++}
++static_assert(sizeof(sigset_t) == sizeof(u64));
++
++static int kw_prog_spawned(void *arg)
++{
++	struct kw_prog *p = arg;
++	int err = kw_prog_become(p);
++
++	if (err) {
++		WRITE_ONCE(p->spawn_err, err);
++		/* Nobody is told of it but kw_prog_spawn(), which waits for this. */
++		WRITE_ONCE(current->exit_signal, 0);
++	}
++	kw_prog_put(p);
++	if (err)
++		do_exit(127 << 8);
++	return 0;
++}
++
++/* The pid of the new process, or why there is none. */
++static long kw_prog_spawn(struct kw_prog *p)
++{
++	struct kernel_clone_args args = {
++		.flags = CLONE_VM | CLONE_VFORK,
++		.exit_signal = SIGCHLD,
++		.fn = kw_prog_spawned,
++		.fn_arg = p,
++	};
++	pid_t pid;
++
++	/* shortcut: a filter would not see these calls; have it look at clone() and execve() if somebody needs both. */
++	if (test_syscall_work(SECCOMP))
++		return -ENOSYS;
++	p->spawn_err = 0;
++	kref_get(&p->ref);	/* the child's: a parent that is killed does not wait */
++	pid = kernel_clone(&args);
++	if (pid < 0) {
++		kw_prog_put(p);
++		return pid;
++	}
++	if (!READ_ONCE(p->spawn_err))
++		return pid;
++	kernel_wait4(pid, NULL, __WALL, NULL);
++	return p->spawn_err;
++}
++
++static struct kw_prog *kw_prog_first(struct kw_prog *p)
++{
++	return p->of ?: p;
++}
++
++/* What a signal does: 0 its default, 1 nothing, 2 it is noted for the program (kw_prog_signal()). */
++static long kw_prog_sigaction(struct kw_prog *p, u32 sig, u32 how)
++{
++	struct k_sigaction act = {};
++	int err;
++
++	if (how > 2)
++		return -EINVAL;
++	/* A fault is the kernel's here, and never the program's. */
++	if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP || sig == SIGSYS)
++		return -EINVAL;
++	/* An address that is no code: kw_prog_signal() comes before anybody would go there. */
++	act.sa.sa_handler = how == 2 ? (__sighandler_t)p->uaddr : how == 1 ? SIG_IGN : SIG_DFL;
++	err = do_sigaction(sig, &act, NULL);
++	if (!err && how != 2)
++		atomic64_andnot(BIT_ULL(sig - 1), &kw_prog_first(p)->signals);
++	return err;
++}
++
++static u64 kw_prog_sigtake(struct kw_prog *p, u64 mask, u64 *left)
++{
++	struct kw_prog *first = kw_prog_first(p);
++	struct kwprog_args *a = page_address(first->window);
++	u64 old;
++
++	*left = 0;
++	if (mask == BIT_ULL(KW_PROG_SIGTIMER - 1)) {
++		old = p->ticked ? mask : 0;
++		p->ticked = false;
++		return old;
++	}
++	/* In this order: one that comes meanwhile is told of again. */
++	WRITE_ONCE(a->signals, 0);
++	WRITE_ONCE(a->interrupt, 0);
++	smp_mb();
++	old = atomic64_fetch_andnot(mask, &first->signals);
++	*left = old & ~mask;
++	if (*left)
++		WRITE_ONCE(a->signals, 1);
++	return old & mask;
++}
++
++/* A signal is to be handled: the program looks for it after its call, which ends with EINTR if it waited. */
++bool kw_prog_signal(int sig)
++{
++	struct kw_prog *p = current->thread.prog;
++	struct kwprog_args *a;
++
++	if (!p || !p->alone)
++		return false;
++	a = page_address(p->window);
++	if (sig == KW_PROG_SIGTIMER) {
++		p->ticked = true;
++	} else if (sig != KW_PROG_SIGWAKE) {
++		atomic64_or(BIT_ULL(sig - 1), &kw_prog_first(p)->signals);
++		smp_mb__after_atomic();
++		WRITE_ONCE(((struct kwprog_args *)page_address(kw_prog_first(p)->window))->signals, 1);
++	}
++	WRITE_ONCE(a->interrupt, 1);
++	return true;
++}
++
++/* The new task: its program has begun already. */
++static int kw_prog_threaded(void *arg)
++{
++	struct kw_prog *p = arg;
++	sigset_t set;
++
++	/* The program's signals are the first thread's to take. */
++	sigfillset(&set);
++	sigdelset(&set, KW_PROG_SIGTIMER);
++	sigdelset(&set, KW_PROG_SIGWAKE);
++	set_current_blocked(&set);
++	start_thread(current_pt_regs(), p->uaddr, 0);
++	kw_prog_place(p);
++	current->thread.prog = p;
++	return 0;
++}
++
++/* A thread of the program, which begins at its export wasi_thread_start(0, @arg): its tid. */
++static long kw_prog_thread(struct kw_prog *p, u32 arg)
++{
++	struct kernel_clone_args args = {
++		.flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM,
++		.fn = kw_prog_threaded,
++	};
++	struct file *exe, *file;
++	struct kw_prog *t;
++	long err;
++
++	if (test_syscall_work(SECCOMP))
++		return -ENOSYS;
++	exe = get_task_exe_file(current);
++	if (!exe)
++		return -ENOENT;
++	t = kw_prog_new(exe, 0);
++	fput(exe);
++	if (IS_ERR(t))
++		return PTR_ERR(t);
++	file = kw_prog_getfile(t);
++	if (IS_ERR(file)) {
++		kw_prog_put(t);
++		return PTR_ERR(file);
++	}
++	err = kw_prog_map(t, file);
++	if (err)
++		goto out;
++	t->of = kw_prog_first(p);
++	kref_get(&t->of->ref);
++	t->thread = t->alone = t->upcalls = true;
++	/* The host's, until it starts the thread. */
++	t->chan->ranges[6] = t->of->id;
++	t->chan->ranges[7] = arg;
++	err = kw_prog_sigaction(p, KW_PROG_SIGWAKE, 2);
++	if (!err)
++		err = kw_prog_start(t);
++	if (err)
++		goto out_unmap;
++	t->started = true;
++	kref_get(&t->ref);
++	args.fn_arg = t;
++	err = kernel_clone(&args);
++	if (err > 0)
++		goto out;
++	kw_prog_end(t);
++	kw_prog_put(t);
++out_unmap:
++	vm_munmap(t->uaddr, PAGE_SIZE << t->order);
++out:
++	fput(file);
++	return err;
++}
++
++/* A thread's last call. */
++static void __noreturn kw_prog_thread_exit(struct pt_regs *regs, struct kw_prog *p)
++{
++	irqentry_enter_from_user_mode(regs);
++	local_irq_enable();
++	/* The pages stay until the worker is gone. */
++	vm_munmap(p->uaddr, PAGE_SIZE << p->order);
++	do_exit(0);
++}
++
++/*
++ * The program's request, with interrupts enabled. True: it is the system call
++ * in @nr and @args; false: it is done, and @args[0] the answer.
++ */
++static bool kw_prog_upcall(struct kw_prog *p, long *nr, s64 *args)
++{
++	struct kwprog_args *a = page_address(p->window);
++	u8 *answer;
++	struct kw_prog_request r;
++	u32 op = kw_prog_request(p, &r), n, kind[6], len[6];
++	unsigned long body;
++	u64 mask, left;
++
++	args[0] = r.err;
++	if (r.err)
++		return false;
++	answer = (u8 *)a + p->body_to;
++	switch (op) {
++	case KW_PROG_R_SPAWN_PROC:
++	case KW_PROG_R_THREAD:
++		args[0] = op == KW_PROG_R_THREAD ? kw_prog_thread(p, kw_prog_u32(&r)) : kw_prog_spawn(p);
++		if (args[0] > 0) {
++			put_unaligned(0, (u32 *)answer);
++			put_unaligned((u32)args[0], (u32 *)(answer + 4));
++			args[0] = 8;
++		}
++		return false;
++	case KW_PROG_R_SIGACTION:
++		n = kw_prog_u32(&r);
++		args[0] = kw_prog_sigaction(p, n, kw_prog_u32(&r));
++		if (!args[0]) {
++			put_unaligned(0, (u32 *)answer);
++			args[0] = 4;
++		}
++		return false;
++	case KW_PROG_R_SIGTAKE:
++		mask = kw_prog_sigtake(p, kw_prog_u64(&r), &left);
++		put_unaligned(0, (u32 *)answer);
++		put_unaligned(mask, (u64 *)(answer + 4));
++		put_unaligned(left, (u64 *)(answer + 12));
++		args[0] = 20;
++		return false;
++	case KW_PROG_R_HAS_SYSCALL:
++		n = kw_prog_u32(&r);
++		args[0] = -ENOSYS;
++		if (n < NR_syscalls && !kw_prog_refused(n)) {
++			put_unaligned(0, (u32 *)answer);
++			args[0] = 4;
++		}
++		return false;
++	case KW_PROG_R_SYSCALL:
++		break;
++	default:
++		args[0] = -ENOSYS;
++		return false;
++	}
++
++	p->msg = 0;
++	*nr = kw_prog_u32(&r);
++	n = kw_prog_u32(&r);
++	args[0] = -EINVAL;
++	if (n > 6)
++		return false;
++	for (u32 i = 0; i < 6; i++) {
++		kind[i] = i < n ? kw_prog_u32(&r) : 0;
++		len[i] = i < n ? kw_prog_u32(&r) : 0;
++		args[i] = i < n ? kw_prog_u64(&r) : 0;
++	}
++	/* The answer is made behind the request, and what the call writes is in its place there. */
++	body = kw_prog_room(&r, 12);
++	for (u32 i = 0; i < n; i++) {
++		if (!kind[i])
++			continue;
++		args[i] = kind[i] & KW_PROG_ARG_IN ? kw_prog_bytes(&r, len[i]) : 0;
++		if (kind[i] & KW_PROG_ARG_OUT) {
++			unsigned long out = kw_prog_room(&r, 4), from = args[i];
++
++			args[i] = kw_prog_room(&r, len[i]);
++			if (r.err)
++				break;
++			/* All of these are in the window. */
++			put_unaligned(len[i], (u32 *)((u8 *)a + (out - p->uaddr)));
++			if (from)
++				memcpy((u8 *)a + (args[i] - p->uaddr), (u8 *)a + (from - p->uaddr), len[i]);
++		}
++	}
++	p->body = body - p->uaddr;
++	p->body_len = r.room - body;
++	if (*nr == __NR_execve && n == 3 && !r.err) {
++		if (kind[1])
++			args[1] = kw_prog_split(&r, args[1], len[1]);
++		if (kind[2])
++			args[2] = kw_prog_split(&r, args[2], len[2]);
++	} else if (*nr == __NR_close && args[0] == 3 && !p->root_closed) {
++		/* The C library's first act. What the process has as 3 is the program's. */
++		p->root_closed = true;
++		p->body_len = 0;
++		put_unaligned(0, (u32 *)answer);
++		put_unaligned(0, (u64 *)(answer + 4));
++		args[0] = 12;
++		return false;
++	} else if (*nr < 0 || *nr >= NR_syscalls || kw_prog_refused(*nr)) {
++		r.err = r.err ?: -ENOSYS;
++	} else if ((*nr == __NR_sendmsg && n == 5) || (*nr == __NR_recvmsg && n == 6)) {
++		/* The header's parts, as it has pointers itself: name, data and control, and for recvmsg() what the header says after it. */
++		struct user_msghdr m = {
++			.msg_name = (void __user *)args[1], .msg_namelen = args[1] ? len[1] : 0, .msg_iovlen = 1,
++			.msg_control = (void __user *)args[3], .msg_controllen = args[3] ? len[3] : 0,
++		};
++		struct iovec iov = { (void __user *)args[2], len[2] };
++		unsigned long at;
++
++		r.room = ALIGN(r.room, 8);
++		at = kw_prog_room(&r, sizeof(m) + sizeof(iov));
++		if (!r.err) {
++			m.msg_iov = (struct iovec __user *)(at + sizeof(m));
++			memcpy((u8 *)a + (at - p->uaddr), &m, sizeof(m));
++			memcpy((u8 *)a + (at - p->uaddr) + sizeof(m), &iov, sizeof(iov));
++			for (int i = 0; i < 3; i++) {
++				p->msg_at[i] = args[1 + i] ? args[1 + i] - p->uaddr : 0;
++				p->msg_len[i] = len[1 + i];
++			}
++			p->msg = *nr == __NR_recvmsg ? at - p->uaddr : 0;
++			args[2] = *nr == __NR_recvmsg ? args[5] : args[4];
++			args[1] = at;
++		}
++	}
++	if (r.err) {
++		p->body_len = 0;
++		args[0] = r.err;
++		return false;
++	}
++	return true;
++}
++#else
++bool kw_prog_signal(int sig)
++{
++	return false;
++}
++#endif
++
+ /*
+  * One step for the program, whose system calls take the task's registers as
+  * arm64 code's do: wait until it has one, or do it. Between two steps the task
+@@ -870,6 +1577,8 @@
+ 	struct kw_prog *p = current->thread.prog;
+ 	struct kw_prog_call_regs *c;
+ 	struct kw_cpu *cpu = wasm_kw_cpu;
++	s64 args[6];
++	long nr;
+ 
+ 	if (!p->task) {
+ 		p->task = current;
+@@ -908,8 +1617,8 @@
+ 		return;
+ 	}
+ 	if (p->phase == KW_PROG_IDLE) {
+-		if (p->state == KW_PROG_RUNS) {
+-			if (kw_prog_spin(p))
++		if (p->state == KW_PROG_RUNS || (p->alone && p->state == KW_PROG_STARTING)) {
++			if (p->state == KW_PROG_RUNS && kw_prog_spin(p))
+ 				return;
+ 			/* Without what the scheduler counts itself, on the way to sleep and back. */
+ 			u64 start = wasm_cpu_clock_get_monotonic() - task_sched_runtime(current);
+@@ -923,24 +1632,48 @@
+ 			return;
+ 		}
+ 		if (p->state != KW_PROG_CALLS) {
+-			kw_prog_leave_serving(regs, p, -ESTALE);
++			kw_prog_leave_serving(regs, p, p->state < 0 ? p->state : -ESTALE);
+ 			return;
+ 		}
+ 		if (!p->step)
+ 			kw_prog_take(p);
+ 		c = &kw_prog_calls_of(p)->call[p->step];
+ 		/* Its last call: the carrier's thread has things to give back, and ends as any. */
++#ifdef CONFIG_SMP
++		if (p->thread && p->alone && c->nr == __NR_exit)
++			kw_prog_thread_exit(regs, p);
++#endif
+ 		if (p->thread && c->nr == __NR_exit) {
+ 			kw_prog_leave_serving(regs, p, 0);
+ 			return;
+ 		}
+-		if (p->upcalls && c->nr == KWPROG_UPCALL) {
++		nr = c->nr;
++		memcpy(args, c->args, sizeof(args));
++#ifdef CONFIG_SMP
++		if (p->alone && nr == KWPROG_UPCALL) {
++			bool call;
++
++			/* As above, before the first step: the system call itself enters the kernel. */
++			local_irq_enable();
++			call = kw_prog_upcall(p, &nr, args);
++			local_irq_disable();
++			if (!call) {
++				/* fork() does not begin with a signal pending: that comes first, and then this request again. */
++				if (args[0] != -ERESTARTNOINTR)
++					kw_prog_next(p, args[0]);
++				irqentry_enter_from_user_mode(regs);
++				irqentry_exit_to_user_mode(regs);
++				return;
++			}
++		}
++#endif
++		if (p->upcalls && nr == KWPROG_UPCALL) {
+ 			p->up = true;
+ 			memcpy(&regs->user.x[1], p->regs, sizeof(p->regs));
+ 			regs->user.x[0] = 1;
+ 			return;
+ 		}
+-		if (p->upcalls ? kw_prog_refused(c->nr) : !kw_prog_allowed(c->nr, c->args[1])) {
++		if (p->upcalls ? kw_prog_refused(nr) : !kw_prog_allowed(nr, args[1])) {
+ 			kw_prog_next(p, -ENOSYS);
+ 			return;
+ 		}
+@@ -951,16 +1684,16 @@
+ 		 * the call is made with a signal pending. A mask to set would take
+ 		 * that back.
+ 		 */
+-		p->interrupted = kw_prog_interrupted(p, c->nr);
+-		if (p->interrupted && ((c->nr == __NR_ppoll && c->args[3]) ||
+-				       (c->nr == __NR_epoll_pwait && c->args[4]))) {
++		p->interrupted = kw_prog_interrupted(p, nr);
++		if (p->interrupted && ((nr == __NR_ppoll && args[3]) ||
++				       (nr == __NR_epoll_pwait && args[4]))) {
+ 			kw_prog_heard(p);
+-			kw_prog_next(p, -EINTR);
++			kw_prog_next(p, kw_prog_body(p, -EINTR));
+ 			return;
+ 		}
+-		regs->user.x[8] = c->nr;
+-		for (int i = 0; i < ARRAY_SIZE(c->args); i++)
+-			regs->user.x[i] = c->args[i];
++		regs->user.x[8] = nr;
++		for (int i = 0; i < ARRAY_SIZE(args); i++)
++			regs->user.x[i] = args[i];
+ 		/* Pairs with kw_prog_irq(), which looks at them the other way round. */
+ 		smp_store_mb(p->phase, KW_PROG_TAKEN);
+ 		if (unlikely(kw_prog_ready(p) == KW_PROG_DIED))
+@@ -1203,27 +1936,19 @@
+ 	return err ?: wait_event_interruptible(kw_prog_wait, READ_ONCE(p->status) != -EINPROGRESS);
+ }
+ 
+-static int kw_prog_load(struct file *file, struct kw_prog_file *pf,
+-			struct kwprog_load *a)
++/* Program with a window of @window_len bytes (0: the default), its module @f with the host. */
++static struct kw_prog *kw_prog_new(struct file *f, u32 window_len)
+ {
+ 	static atomic_t last_id;
+-	CLASS(fd, fd)(a->fd);
+ 	struct kw_prog *p;
+-	unsigned long uaddr;
+ 	int err;
+ 
+-	if (pf->prog)
+-		return -EBUSY;
+-	if (a->flags || a->window_len > KW_PROG_WINDOW_MAX)
+-		return -EINVAL;
+-	if (fd_empty(fd) || !(fd_file(fd)->f_mode & FMODE_READ))
+-		return -EBADF;
+-	if (!S_ISREG(file_inode(fd_file(fd))->i_mode))
+-		return -EINVAL;
++	if (!S_ISREG(file_inode(f)->i_mode))
++		return ERR_PTR(-EINVAL);
+ 
+ 	p = kzalloc(sizeof(*p), GFP_KERNEL);
+ 	if (!p)
+-		return -ENOMEM;
++		return ERR_PTR(-ENOMEM);
+ 	kref_init(&p->ref);
+ 	INIT_LIST_HEAD(&p->loading);
+ 	INIT_LIST_HEAD(&p->serving);
+@@ -1232,7 +1957,7 @@
+ 		p->id = atomic_inc_return(&last_id) & INT_MAX;
+ 	while (!p->id);
+ 
+-	p->order = get_order(a->window_len ? max_t(u32, a->window_len, KW_PROG_WINDOW_MIN) :
++	p->order = get_order(window_len ? max_t(u32, window_len, KW_PROG_WINDOW_MIN) :
+ 			     KW_PROG_WINDOW_DEFAULT);
+ 	p->window = alloc_pages(GFP_USER | __GFP_ACCOUNT | __GFP_COMP | __GFP_ZERO | __GFP_NOWARN, p->order);
+ 	if (!p->window && p->order <= get_order(KW_PROG_WINDOW_DEFAULT)) {
+@@ -1252,7 +1977,7 @@
+ 	if (!p->chan)
+ 		goto err_put;
+ #endif
+-	err = kw_prog_send(p, fd_file(fd));
++	err = kw_prog_send(p, f);
+ 	spin_lock_irq(&kw_prog_loading_lock);
+ 	list_del_init(&p->loading);
+ 	spin_unlock_irq(&kw_prog_loading_lock);
+@@ -1260,6 +1985,29 @@
+ 		err = p->status;
+ 	if (err)
+ 		goto err_put;
++	return p;
++
++err_put:
++	kw_prog_put(p);
++	return ERR_PTR(err);
++}
++
++static int kw_prog_load(struct file *file, struct kw_prog_file *pf,
++			struct kwprog_load *a)
++{
++	CLASS(fd, fd)(a->fd);
++	struct kw_prog *p;
++	unsigned long uaddr;
++
++	if (pf->prog)
++		return -EBUSY;
++	if (a->flags || a->window_len > KW_PROG_WINDOW_MAX)
++		return -EINVAL;
++	if (fd_empty(fd) || !(fd_file(fd)->f_mode & FMODE_READ))
++		return -EBADF;
++	p = kw_prog_new(fd_file(fd), a->window_len);
++	if (IS_ERR(p))
++		return PTR_ERR(p);
+ 
+ 	/*
+ 	 * For kw_prog_mmap(), which takes no lock: whoever has the file may be in
+@@ -1274,10 +2022,6 @@
+ 	a->window_len = PAGE_SIZE << p->order;
+ 	a->id = p->id;
+ 	return 0;
+-
+-err_put:
+-	kw_prog_put(p);
+-	return err;
+ }
+ 
+ /*
+@@ -1334,6 +2078,24 @@
+ }
+ #endif
+ 
++/* Have the host start @p. */
++static int kw_prog_start(struct kw_prog *p)
++{
++	int err;
++
++	p->clock = kw_prog_own_clock();
++	err = kw_host_call(kw_prog_start_fn, p);
++	if (err < 0)
++		return err;
++	p->spin = err * NSEC_PER_USEC;
++	p->spin_penalty = KW_PROG_SPIN_PENALTY_MIN;
++	p->state = KW_PROG_STARTING;
++	spin_lock_irq(&kw_prog_serving_lock);
++	list_add_tail(&p->serving, &kw_prog_serving_list);
++	spin_unlock_irq(&kw_prog_serving_lock);
++	return 0;
++}
++
+ /*
+  * Start program @id in a thread of the host's, and serve it from the way back
+  * to user mode on. @of: as a thread of that program, which begins with @arg.
+@@ -1363,16 +2125,9 @@
+ 	}
+ 	/* Interrupted, the ioctl starts over, and finds the thread on its way. */
+ 	if (list_empty(&p->serving)) {
+-		p->clock = kw_prog_own_clock();
+-		err = kw_host_call(kw_prog_start_fn, p);
+-		if (err < 0)
++		err = kw_prog_start(p);
++		if (err)
+ 			return err;
+-		p->spin = err * NSEC_PER_USEC;
+-		p->spin_penalty = KW_PROG_SPIN_PENALTY_MIN;
+-		p->state = KW_PROG_STARTING;
+-		spin_lock_irq(&kw_prog_serving_lock);
+-		list_add_tail(&p->serving, &kw_prog_serving_list);
+-		spin_unlock_irq(&kw_prog_serving_lock);
+ 	}
+ 	if (flags & KWPROG_RUN_START)
+ 		return 0;
+@@ -1506,6 +2261,131 @@
+ 	.llseek		= noop_llseek,
+ };
+ 
++#ifdef CONFIG_SMP
++/*
++ * execve() of a module, without any arm64 code: the process has the window and
++ * a stack that only execve() itself used, and its pc is where nothing is.
++ */
++static struct linux_binfmt kw_prog_format;
++static bool kw_prog_binfmt;
++module_param_named(binfmt, kw_prog_binfmt, bool, 0644);
++
++/* A file as of /dev/kwprog, which has @p from now on. */
++static struct file *kw_prog_getfile(struct kw_prog *p)
++{
++	struct kw_prog_file *pf = kzalloc(sizeof(*pf), GFP_KERNEL);
++	struct file *file;
++
++	if (!pf)
++		return ERR_PTR(-ENOMEM);
++	mutex_init(&pf->lock);
++	pf->prog = p;
++	file = anon_inode_getfile("[kwprog]", &kw_prog_fops, pf, O_RDWR);
++	if (IS_ERR(file))
++		kfree(pf);
++	return file;
++}
++
++/* The mapping has the file, and with it the window. */
++static int kw_prog_map(struct kw_prog *p, struct file *file)
++{
++	unsigned long uaddr = vm_mmap(file, 0, PAGE_SIZE << p->order, PROT_READ | PROT_WRITE, MAP_SHARED, 0);
++
++	if (IS_ERR_VALUE(uaddr))
++		return uaddr;
++	p->uaddr = uaddr;
++	return 0;
++}
++
++/* Where the strings are, for the window and for /proc. */
++static int kw_prog_strings(struct kw_prog *p, struct linux_binprm *bprm, u32 len)
++{
++	struct kwprog_args *a = page_address(p->window);
++	struct mm_struct *mm = current->mm;
++	u32 args = 0;
++
++	/* argc strings, then envc strings, as struct kwprog_args has them. */
++	if (copy_from_user(a->strings, (void __user *)bprm->p, len))
++		return -EFAULT;
++	for (int i = 0; i < bprm->argc; i++)
++		args += strnlen(a->strings + args, len - args) + 1;
++	if (args > len)
++		return -EINVAL;
++	a->argc = bprm->argc;
++	a->argv_len = args;
++	a->envc = bprm->envc;
++	a->env_len = len - args;
++	a->cwd = KWPROG_CWD_OFF;
++	mm->arg_start = bprm->p;
++	mm->arg_end = mm->env_start = bprm->p + args;
++	mm->env_end = bprm->p + len;
++	return 0;
++}
++
++static int kw_prog_load_binary(struct linux_binprm *bprm)
++{
++	/* From the last string pushed to the file's name, which was the first. */
++	u32 len = bprm->exec - bprm->p, need = sizeof(struct kwprog_args) + len;
++	struct pt_regs *regs = current_pt_regs();
++	struct kw_prog *p;
++	struct file *file;
++	int err;
++
++	if (!kw_prog_binfmt || memcmp(bprm->buf, "\0asm\1\0\0", 8))
++		return -ENOEXEC;
++	if (need > KW_PROG_WINDOW_MAX - KW_PROG_WINDOW_DEFAULT)
++		return -E2BIG;
++	p = kw_prog_new(bprm->file, need > KW_PROG_WINDOW_DEFAULT / 4 ? need + KW_PROG_WINDOW_DEFAULT : 0);
++	if (IS_ERR(p))
++		return PTR_ERR(p);
++	file = kw_prog_getfile(p);
++	if (IS_ERR(file)) {
++		kw_prog_put(p);
++		return PTR_ERR(file);
++	}
++
++	err = begin_new_exec(bprm);
++	if (err)
++		goto out;
++	/* The process is the new one from here on: an error ends it. */
++#ifdef CONFIG_WASM_X86
++	clear_thread_flag(TIF_IA32);
++	clear_thread_flag(TIF_X86);
++#endif
++	current->personality &= ~READ_IMPLIES_EXEC;
++	setup_new_exec(bprm);
++	err = setup_arg_pages(bprm, STACK_TOP, EXSTACK_DISABLE_X);
++	if (err)
++		goto out;
++	err = kw_prog_strings(p, bprm, len);
++	if (err)
++		goto out;
++	err = kw_prog_map(p, file);
++	if (err)
++		goto out;
++	set_binfmt(&kw_prog_format);
++	finalize_exec(bprm);
++	start_thread(regs, p->uaddr, bprm->p);
++	err = kw_prog_start(p);
++	if (err)
++		goto out;
++	p->started = true;
++	p->upcalls = true;
++	p->alone = true;
++	kref_get(&p->ref);
++	kw_prog_place(p);
++	current->thread.prog = p;
++out:
++	fput(file);
++	return err;
++}
++
++static struct linux_binfmt kw_prog_format = {
++	.module		= THIS_MODULE,
++	.load_binary	= kw_prog_load_binary,
++};
++#endif
++
+ /*
+  * For everybody, like the binfmt_misc entry that leads here: a program can
+  * call nothing that arm64 code of the same user cannot. But its memory, its
+@@ -1564,6 +2444,10 @@
+ 	err = misc_register(&kw_prog_misc);
+ 	if (err)
+ 		goto err_call_irq;
++#ifdef CONFIG_SMP
++	/* Before binfmt_misc, whose entry leads to kwwasi. */
++	insert_binfmt(&kw_prog_format);
++#endif
+ 	pvclock_gtod_register_notifier(&kw_prog_clock_nb);
+ 	kw_park_register_restore_notifier(&kw_prog_restore_nb);
+ 	pr_info("kwprog: WebAssembly programs in threads of the host, /dev/kwprog\n");
+--- a/arch/wasm/kernel/signal.c
++++ b/arch/wasm/kernel/signal.c
+@@ -28,6 +28,7 @@
+ #include <asm/syscall.h>
+ #include <asm/kw_emu.h>
+ #include <asm/kwcpu.h>
++#include <asm/kwprog.h>
+ #include <asm/x86.h>
+ 
+ struct rt_sigframe {
+@@ -265,6 +266,11 @@
+ 	sigset_t *oldset = sigmask_to_save();
+ 	int ret;
+ 
++	/* No handler runs, so there is nothing to block meanwhile. */
++	if (kw_prog_signal(ksig->sig)) {
++		restore_saved_sigmask();
++		return;
++	}
+ 	rseq_signal_deliver(ksig, regs);
+ 	ret = setup_rt_frame(ksig, oldset, regs);
+ 	/* A stepping tracee stops at the handler's first instruction. */
+--- a/arch/wasm/Makefile
++++ b/arch/wasm/Makefile
+@@ -57,6 +57,9 @@
+ # from unkernel's `zig build`: zig-out/lib/libkwemu.a or kwemu.o).
+ ifneq ($(KWEMU),)
+ libs-y += $(KWEMU)
++else
++# kwemu_stub.c, which has no caches (mm/tlb.c).
++KBUILD_CPPFLAGS += -DKW_NO_EMU
+ endif
+ 
+ # The x86-64 syscall table's headers (kernel/syscalls/Makefile).
+--- a/arch/wasm/mm/tlb.c
++++ b/arch/wasm/mm/tlb.c
+@@ -67,6 +67,9 @@
+ 	phys_addr_t free = memblock_phys_mem_size() - memblock_reserved_size();
+ 	int cpus = 1;
+ 
++	/* kwemu_stub.c only has the struct. */
++	if (IS_ENABLED(KW_NO_EMU))
++		return PAGE_SIZE;
+ #ifdef CONFIG_SMP
+ 	cpus = min_t(int, wasm_cpu_count(), nr_cpu_ids);
+ #endif
+@@ -78,7 +81,7 @@
+ struct kw_cpu *__init kw_cpu_alloc(void)
+ {
+ 	/* Whole pageblocks of it can be a CMA area (kw_cache_lend()). */
+-	return memblock_alloc_raw(kw_cpu_size, CMA_MIN_ALIGNMENT_BYTES);
++	return memblock_alloc_raw(kw_cpu_size, IS_ENABLED(KW_NO_EMU) ? PAGE_SIZE : CMA_MIN_ALIGNMENT_BYTES);
+ }
+ 
+ #ifdef CONFIG_SMP

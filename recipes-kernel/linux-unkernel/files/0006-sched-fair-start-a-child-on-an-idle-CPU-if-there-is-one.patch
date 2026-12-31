@@ -1,0 +1,39 @@
+sched/fair: start a child on an idle CPU if there is one
+
+unkernel keeps the child of fork() on its parent's CPU if the parent is all
+that runs there, as waking another CPU costs a wakeup of a host's thread. But
+then parent and child wait for each other's CPU. With an idle CPU at hand the
+child now starts there; without one it stays local as before.
+
+Programs in WebAssembly, with a shell that starts them: a start 0.35 -> 0.30 ms
+and "echo | cat" 1.27 -> 1.25 with 4 CPUs, 0.40 -> 0.38 and 1.55 -> 1.25 with
+24, nothing slower (measured with kw_fork_local=0, which is the same while a CPU
+is idle).
+
+Taken from unkernel's pull request 495, by quake.
+
+Upstream-Status: Submitted [https://github.com/pithings/unkernel/pull/495]
+---
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -9922,12 +9922,19 @@ core_param(kw_fork_local, kw_fork_local, int, 0644);
+ static bool stay_fork_local(struct task_struct *p, int cpu)
+ {
+ 	int mode = READ_ONCE(kw_fork_local);
++	int c;
+ 
+ 	if (!mode || !cpumask_test_cpu(cpu, p->cpus_ptr))
+ 		return false;
+ 	if (mode == 2)
+ 		return true;
+-	return !same_thread_group(p, current) && this_rq()->nr_running <= 1;
++	if (same_thread_group(p, current) || this_rq()->nr_running > 1)
++		return false;
++	for_each_cpu_and(c, p->cpus_ptr, cpu_active_mask) {
++		if (c != cpu && idle_cpu(c))
++			return false;
++	}
++	return true;
+ }
+ #endif
+ 

@@ -1,0 +1,245 @@
+From: Thomas Roos <thomas@roosesweb.de>
+Subject: [PATCH] js: have V8 give back ended programs' memories
+
+A page has 1 TiB of address space for memories (V8's sandbox), and each
+takes 8 GiB, or 4 without WebAssemblyTrapHandler: 128 fit. A program had
+two, its own and a word for its gate, and an idle worker keeps those of its
+last program until V8 collects its garbage. With so small a heap that
+hardly ever happens.
+
+An image built by BitBake in Chrome failed: "WebAssembly.Memory(): could
+not allocate memory". After it, idle workers held 98 areas.
+
+Have all gates in one memory. And if there is no room for a program's
+memory, tell the idle workers to forget theirs, and try again.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+--- a/js/core/prog-lend.wat
++++ b/js/core/prog-lend.wat
+@@ -4,6 +4,7 @@
+ (module
+   (import "lend" "kernel" (memory $k 1 65536 shared))
+   (import "lend" "gate" (memory $g 1 1 shared))
++  (import "lend" "at" (global $at i32))
+   (import "lend" "chan" (global $chan i32))
+   (import "lend" "in" (global $in i32))
+   (import "lend" "out" (global $out i32))
+@@ -13,10 +14,10 @@
+   (import "lend" "enter" (func $slow_enter))
+   (import "lend" "leave" (func $slow_leave))
+   (func (export "enter")
+-    (if (i32.ne (i32.atomic.rmw.cmpxchg $g (i32.const 0) (global.get $out) (global.get $in)) (global.get $out))
++    (if (i32.ne (i32.atomic.rmw.cmpxchg $g (global.get $at) (global.get $out) (global.get $in)) (global.get $out))
+       (then (call $slow_enter))))
+   (func (export "leave")
+-    (if (i32.ne (i32.atomic.rmw.cmpxchg $g (i32.const 0) (global.get $in) (global.get $out)) (global.get $in))
++    (if (i32.ne (i32.atomic.rmw.cmpxchg $g (global.get $at) (global.get $in) (global.get $out)) (global.get $in))
+       (then (call $slow_leave))))
+   (func (export "hop") (param $last i32)
+     (if (i32.eqz (local.get $last)) (then
+--- a/js/core/prog-serve.ts
++++ b/js/core/prog-serve.ts
+@@ -39,6 +39,15 @@
+  * one takes some 25 ms more to start. One for each CPU: with fewer, short programs started on all CPUs at once took
+  * 0.65 ms each instead of 0.2 (16 CPUs). And 16 at least: a pipeline of four commands took 12 ms with 4, 2.5 with 16. Zig's programs begin with 257 pages, a stack of 16 MiB.
+  */
++/**
++ * How often, and how long after the idle workers were told to forget theirs, a program's memory is tried again.
++ * All of a page's have 1 TiB of address space, and each takes 8 GiB of it (4 without WebAssemblyTrapHandler).
++ */
++const MEMORY_TRIES = 200, MEMORY_WAIT_MS = 5;
++/** With as many programs a worker forgets the last one's memory at once, or it would have two for as long as the next one runs. */
++const MANY = 16;
++/** The gates' distance in their memory: a cache line. */
++const GATE_BYTES = 64, GATES = 65536 / GATE_BYTES;
+ const IDLE_WORKERS = 16, IDLE_WORKERS_MAX = 32, IDLE_MS = 30000, IDLE_PAGES = 512;
+ 
+ /**
+@@ -117,6 +126,9 @@
+ 	#opts: ProgServerOptions;
+ 	#served = new Map<number, Served>();
+ 	#counts = { workers: 0, idle: 0 };
++	/** All programs' gates, as each memory takes much address space (MEMORY_TRIES). prog-lend.wat uses it too. */
++	#gates: WebAssembly.Memory | undefined;
++	#gate = 0;
+ 	#pool: WorkerPool | undefined;
+ 	/** A worker's memory, for its next program. */
+ 	#memories = new WeakMap<ProgramWorker, WebAssembly.Memory>();
+@@ -226,6 +238,7 @@
+ 				const done = s.gate ? was === SHUT && !s.told : state < 0 || (state === EXITED && (s.refused || this.#called(s)));
+ 				// The kernel's memory: a wait of #speak()'s would stay for as long as nobody uses that address.
+ 				if (s.gate && s.words) Atomics.notify(s.ctl, REP >> 2);
++				if (this.#served.size >= MANY && !s.gone) s.worker.ep.post({ t: "forget" });
+ 				this.#pool!.release(s.worker, done && s.ctl[PAGES >> 2]! >>> 0 <= IDLE_PAGES);
+ 				return 0;
+ 			},
+@@ -241,6 +254,27 @@
+ 		if (this.bell) Atomics.notify(this.bell, 0); // the listener goes
+ 	}
+ 
++	/** A shared memory, if need be once the ended programs' have gone. */
++	#memory(initial: number, maximum: number): WebAssembly.Memory {
++		for (let i = 1; ; i++) try {
++			return new WebAssembly.Memory({ initial, maximum, shared: true });
++		} catch (e) {
++			if (i === MEMORY_TRIES) throw e;
++			this.#pool!.forget();
++			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, MEMORY_WAIT_MS);
++		}
++	}
++
++	/** A gate that no program has, open. Not the last one's: its worker may still look at it. */
++	#newGate(buffer: ArrayBufferLike): Int32Array {
++		const used = new Set([...this.#served.values()].map((s) => s.gate?.byteOffset));
++		if (used.size >= GATES) throw new RangeError("too many programs");
++		do this.#gate = (this.#gate + GATE_BYTES) % (GATES * GATE_BYTES); while (used.has(this.#gate));
++		const gate = new Int32Array(buffer, this.#gate, 1);
++		Atomics.store(gate, 0, OUT);
++		return gate;
++	}
++
+ 	#u8: Uint8Array | undefined;
+ 	#kernel(): Uint8Array {
+ 		const { buffer } = this.#opts.memory();
+@@ -345,17 +379,16 @@
+ 				memory = new WebAssembly.Memory({ initial: pages, maximum: pages, shared: true });
+ 				this.#memories.set(worker, memory);
+ 			}
+-			const program = parent?.program ?? (compiled.memory?.shared ? new WebAssembly.Memory({ initial: compiled.memory.initial, maximum: compiled.memory.maximum!, shared: true }) : undefined);
++			const program = parent?.program ?? (compiled.memory?.shared ? this.#memory(compiled.memory.initial, compiled.memory.maximum!) : undefined);
+ 			const bytes = new Uint8Array(memory.buffer), channel = shared ? call : 0, at = shared ? pa : WINDOW;
+ 			if (shared) bytes.fill(0, channel, channel + WINDOW); // a start before this one failed, perhaps
+ 			else {
+ 				bytes.fill(0);
+ 				bytes.set(window.subarray(0, ARGS_HEADER + argvLen + envLen), WINDOW);
+ 			}
+-			// A memory, as prog-lend.wat uses it too.
+-			const gateMemory = shared ? new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }) : undefined;
++			const gateMemory = shared ? this.#gates ??= this.#memory(1, 1) : undefined, gate = gateMemory && this.#newGate(gateMemory.buffer);
+ 			const s: Served = {
+-				worker, program, ctl: new Int32Array(memory.buffer, channel, WINDOW >> 2), channel, ...(shared && gateMemory && { gate: new Int32Array(gateMemory.buffer, 0, 1) }),
++				worker, program, ctl: new Int32Array(memory.buffer, channel, WINDOW >> 2), channel, ...(gate && { gate }),
+ 				bytes, at: at + args, pa: pa + args, va: va + BigInt(args), len: len - args, call, clock, name: new TextDecoder().decode(end < 0 ? strings : strings.subarray(0, end)),
+ 			};
+ 			this.#setClock(s);
+@@ -383,7 +416,7 @@
+ 				t: "start-direct", module: compiled.module, ...(shared && this.#opts.kernel && { kernel: this.#opts.kernel }),
+ 				...(compiled.memory && { memoryType: { initial: compiled.memory.initial, ...(compiled.memory.maximum === undefined ? {} : { maximum: compiled.memory.maximum }) } }),
+ 				name: s.name, program, ...(of && { thread: arg! }),
+-				memory, channel, ...(shared ? { gate: s.gate!.buffer as SharedArrayBuffer, gateMemory: gateMemory! } : { bell: this.bell!.buffer as SharedArrayBuffer }),
++				memory, channel, ...(shared ? { gate: s.gate!.buffer as SharedArrayBuffer, gateMemory: gateMemory!, gateAt: s.gate!.byteOffset } : { bell: this.bell!.buffer as SharedArrayBuffer }),
+ 				spinUs, clock: shared || !clock ? clock : CLOCK, clocksource: { timeOrigin: performance.timeOrigin, offset: this.#opts.clockOffset().buffer as SharedArrayBuffer },
+ 				window: { pa: s.at, va: s.va, len: s.len },
+ 				args: { pa: at + ARGS_HEADER, argc, argvLen, envc, envLen, cwd: cwd <= 4 ? cwd : 0 },
+--- a/js/core/prog-shim.ts
++++ b/js/core/prog-shim.ts
+@@ -151,7 +151,7 @@
+ 
+ /** @internal Calls in the program's own thread (prog-lend.wat), base64. */
+ export const progLendWasm =
+-	"AGFzbQEAAAABDQNgAABgAX8AYAF+AX8ChgEKBGxlbmQGa2VybmVsAgMBgIAEBGxlbmQEZ2F0ZQIDAQEEbGVuZARjaGFuA38ABGxlbmQCaW4DfwAEbGVuZANv" +
+-	"dXQDfwAEbGVuZAZib3Jyb3cAAgRsZW5kA2hvcAABBGxlbmQGaGFuZGVkAAAEbGVuZAVlbnRlcgAABGxlbmQFbGVhdmUAAAMEAwAAAQcXAwVlbnRlcgAFBWxl" +
+-	"YXZlAAYDaG9wAAcKbQMVAEEAIwIjAf5IQgEAIwJHBEAQAwsLFQBBACMBIwL+SEIBACMBRwRAEAQLCz8AIABFBEAjAEEBQQL+SAJIQQFGBEAjACMA/hACAEEB" +
+-	"av4XAgAjAK0QAARAEAIFIwBBAf4XAkgLDwsLIAAQAQs=";
++	"AGFzbQEAAAABDQNgAABgAX8AYAF+AX8CkQELBGxlbmQGa2VybmVsAgMBgIAEBGxlbmQEZ2F0ZQIDAQEEbGVuZAJhdAN/AARsZW5kBGNoYW4DfwAEbGVuZAJp" +
++	"bgN/AARsZW5kA291dAN/AARsZW5kBmJvcnJvdwACBGxlbmQDaG9wAAEEbGVuZAZoYW5kZWQAAARsZW5kBWVudGVyAAAEbGVuZAVsZWF2ZQAAAwQDAAABBxcD" +
++	"BWVudGVyAAUFbGVhdmUABgNob3AABwptAxUAIwAjAyMC/khCAQAjA0cEQBADCwsVACMAIwIjA/5IQgEAIwJHBEAQBAsLPwAgAEUEQCMBQQFBAv5IAkhBAUYE" +
++	"QCMBIwH+EAIAQQFq/hcCACMBrRAABEAQAgUjAUEB/hcCSAsPCwsgABABCw==";
+--- a/js/core/prog-worker.ts
++++ b/js/core/prog-worker.ts
+@@ -76,6 +76,8 @@
+ 	/** ProgServerOptions.kernel, and the memory that `gate` is in. */
+ 	kernel?: WebAssembly.Module;
+ 	gateMemory?: WebAssembly.Memory;
++	/** Where `gate` is in it. */
++	gateAt?: number;
+ 	t: "start-direct";
+ 	module: WebAssembly.Module;
+ 	/** env.memory's limits when the module imports one. */
+@@ -286,7 +288,7 @@
+ export function runDirect(start: DirectStart, port: WasiProgramPort): void {
+ 	const { module, memoryType, memory, channel, window, args } = start, { buffer } = memory;
+ 	const ctl = new Int32Array(buffer, channel, WINDOW >> 2), words = new Int32Array(buffer);
+-	const bell = start.bell && new Int32Array(start.bell), gate = start.gate && new Int32Array(start.gate);
++	const bell = start.bell && new Int32Array(start.bell), gate = start.gate && new Int32Array(start.gate, start.gateAt, 1);
+ 	const req = REQ >> 2, rep = REP >> 2, state = STATE >> 2;
+ 	const ring = () => {
+ 		if (bell) {
+@@ -478,7 +480,7 @@
+ 		if (start.kernel && start.gateMemory) {
+ 			borrow ??= borrower(start.kernel, memory);
+ 			lend = new WebAssembly.Instance(lendModule ??= new WebAssembly.Module(unbase64(progLendWasm)), {
+-				lend: { kernel: memory, gate: start.gateMemory, chan: constant(channel), in: constant(IN), out: constant(OUT), borrow, hop, enter, leave, handed },
++				lend: { kernel: memory, gate: start.gateMemory, at: constant(start.gateAt!), chan: constant(channel), in: constant(IN), out: constant(OUT), borrow, hop, enter, leave, handed },
+ 			} as unknown as WebAssembly.Imports).exports as typeof lend;
+ 		}
+ 		const shimmed = new WebAssembly.Instance(start.program ? (sharedShim ??= new WebAssembly.Module(sharedShimBytes())) : (shim ??= new WebAssembly.Module(shimBytes())), {
+--- a/js/core/wasi-common.ts
++++ b/js/core/wasi-common.ts
+@@ -49,3 +49,19 @@
+ 		return u.user + u.system;
+ 	};
+ })();
++
++let garbage = 0;
++/**
++ * @internal
++ * Have V8 collect this thread's garbage now, with the memories of ended
++ * programs. It does so before it gives up on an ArrayBuffer that it cannot
++ * give. One that it can only starts a collection, which goes on when the
++ * thread waits for messages, so perhaps never.
++ */
++export function collectGarbage(): void {
++	try {
++		garbage = new ArrayBuffer(2 ** 33).byteLength;
++	} catch {
++		garbage = 0;
++	}
++}
+--- a/js/core/wasi-exec.ts
++++ b/js/core/wasi-exec.ts
+@@ -1358,6 +1358,11 @@
+ 		return w;
+ 	}
+ 
++	/** The idle ones let go of their last program's memory, soon. */
++	forget(): void {
++		for (const w of this.#idle) w.ep.post({ t: "forget" });
++	}
++
+ 	release(w: ProgramWorker, reusable: boolean): void {
+ 		w.on = undefined;
+ 		if (!w.alive) return;
+--- a/js/core/wasi-program.ts
++++ b/js/core/wasi-program.ts
+@@ -69,7 +69,7 @@
+ // Universal: no node: imports, no DOM.
+ 
+ import { type DirectStart, prepareDirect, runDirect } from "./prog-worker.ts";
+-import { endedBy, threadCpuUs, WASI_MEMORY, WASI_MODULES, wasiErrno } from "./wasi-common.ts";
++import { collectGarbage, endedBy, threadCpuUs, WASI_MEMORY, WASI_MODULES, wasiErrno } from "./wasi-common.ts";
+ 
+ export { endedBy, WASI_MEMORY, WASI_MODULES, wasiErrno };
+ 
+@@ -481,6 +481,8 @@
+ 	}
+ 	/** Run this program, whose calls go to the kernel (prog.ts). */
+ 	| DirectStart
++	/** Memory is short: the ended program's is to go. */
++	| { t: "forget" }
+ 	/** kwwasi's REPLY to the last request: i32 Linux errno, then the result. */
+ 	| { t: "reply"; body: Uint8Array };
+ 
+@@ -551,7 +553,10 @@
+ 			});
+ 		} else if (msg.t === "start-direct" && !prog) {
+ 			runDirect(msg, port);
++			msg.program = undefined;
+ 			prepareDirect();
++		} else if (msg.t === "forget" && !prog) {
++			collectGarbage();
+ 		} else if (msg.t === "reply") {
+ 			prog?.reply(msg.body);
+ 		}

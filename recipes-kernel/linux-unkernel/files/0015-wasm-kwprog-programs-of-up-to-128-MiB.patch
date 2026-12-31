@@ -1,0 +1,18 @@
+wasm: kwprog: programs of up to 128 MiB
+
+LLVM with clang and the linker in one program has 77 MiB. The page takes 128 MiB
+(PENDING_MAX in js/core/prog.ts).
+
+Upstream-Status: Pending
+---
+--- a/arch/wasm/kernel/kwprog.c
++++ b/arch/wasm/kernel/kwprog.c
+@@ -132,7 +132,7 @@
+ #include <asm/time.h>
+ #include <asm/wasm.h>
+ 
+-#define KW_PROG_MAX_MODULE	SZ_64M
++#define KW_PROG_MAX_MODULE	SZ_128M
+ #define KW_PROG_CHUNK		SZ_256K
+ #define KW_PROG_WINDOW_MIN	SZ_128K
+ #define KW_PROG_WINDOW_DEFAULT	SZ_256K

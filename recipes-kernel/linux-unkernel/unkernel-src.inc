@@ -12,4 +12,8 @@ UNKERNEL_SRC = "${UNPACKDIR}/unkernel"
 FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
 SRC_URI += "file://0001-kwprog-wip.patch;patchdir=${UNKERNEL_SRC} \
             file://0003-kwprog-keep-more-workers-and-compiled-modules.patch;patchdir=${UNKERNEL_SRC} \
+            file://0005-js-look-for-a-program-s-next-call-on-every-host.patch;patchdir=${UNKERNEL_SRC} \
+            file://0008-js-run-a-program-s-system-calls-in-its-own-thread.patch;patchdir=${UNKERNEL_SRC} \
+            file://0010-js-give-a-program-the-guest-s-memory-if-it-asks.patch;patchdir=${UNKERNEL_SRC} \
+            file://0016-js-have-V8-give-back-ended-programs-memories.patch;patchdir=${UNKERNEL_SRC} \
             "

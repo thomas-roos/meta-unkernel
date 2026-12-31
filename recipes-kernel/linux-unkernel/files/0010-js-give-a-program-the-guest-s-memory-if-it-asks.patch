@@ -1,0 +1,72 @@
+js: give a program the guest's memory if it asks
+
+The host's part of shared mappings (0009): a program that imports "kwmap" "memory" gets
+the guest's memory as a second one, and unkernel_linux_v0 has the calls to map, to give
+back and to write to the file.
+
+Upstream-Status: Pending
+---
+--- a/js/core/prog.ts
++++ b/js/core/prog.ts
+@@ -67,7 +67,7 @@
+  */
+ function foreign({ module, name, kind }: WebAssembly.ModuleImportDescriptor): string | undefined {
+ 	const known = kind === "function" ? isProvided(module, name) || !!HOST_FUNCTIONS.get(module)?.includes(name)
+-		: kind === "memory" && module === WASI_MEMORY.module && name === WASI_MEMORY.name;
++		: kind === "memory" && ((module === WASI_MEMORY.module && name === WASI_MEMORY.name) || (module === "kwmap" && name === "memory"));
+ 	return known ? undefined : `it imports ${module}.${name}`;
+ }
+ 
+--- a/js/core/prog-worker.ts
++++ b/js/core/prog-worker.ts
+@@ -470,6 +470,8 @@
+ 			...wasi,
+ 			...linux?.imports,
+ 			...(imported ? { [WASI_MEMORY.module]: { [WASI_MEMORY.name]: imported } } : {}),
++			// The guest's, for shared mappings (Binaryen's map-memory). Such a program can reach all of it.
++			kwmap: { memory },
+ 		} as WebAssembly.Imports).exports;
+ 		progMemory = imported ?? program.memory as WebAssembly.Memory;
+ 		linux?.setMemory(progMemory);
+--- a/js/core/wasi-program.ts
++++ b/js/core/wasi-program.ts
+@@ -124,6 +124,8 @@
+ const R_SIGTAKE = 48;
+ const R_SIGFD = 49;
+ const R_HAS_SYSCALL = 50;
++/** The kernel's own (kwprog.c): shared mappings of a program that has its memory. */
++const R_MAP = 52, R_PAGES = 53, R_UNMAP = 54, R_SYNC = 55, R_RESIZE = 56;
+ 
+ /**
+  * @internal wasi-threads: a module imports this function and a shared
+@@ -151,7 +153,7 @@
+  */
+ export const HOST_FUNCTIONS: ReadonlyMap<string, readonly string[]> = new Map([
+ 	[POSIX_MODULE, ["start_info", "start_cwd", "spawn", "wait", "kill", "sigaction", "sigtake", "sigfd", "thread", "pipe", "dup", "dup2"]],
+-	[LINUX_MODULE, ["syscall", "sendmsg", "recvmsg", "has_syscall"]],
++	[LINUX_MODULE, ["syscall", "sendmsg", "recvmsg", "has_syscall", "map", "map_resize", "map_pages", "map_end"]],
+ ]);
+ /** The most argument bytes one system call or spawn may carry (kwwasi.c LINUX_MAX). */
+ const LINUX_MAX = 1 << 20;
+@@ -1245,6 +1247,21 @@
+ 			// (u32 nr, u32 cmd) -> i32: 1 if `syscall` does it (with this ioctl or fcntl command), else 0
+ 			has_syscall: (nr: number, cmd: number) => nr === SYS_sendmsg || nr === SYS_recvmsg ? 0 :
+ 				then(this.#call(R_HAS_SYSCALL, new Enc().u32(nr).u32(cmd)), (r) => r.linux ? 0 : 1),
++			// (i32 fd, u32 prot, u32 flags, u32 pages, u64 page) -> i32 id
++			map: (fd: number, prot: number, flags: number, pages: number, page: bigint) => !this.#direct ? -ENOSYS :
++				then(this.#call(R_MAP, new Enc().u32(fd).u32(prot).u32(flags).u32(pages).u64(page)), (r) => r.linux ? -r.linux : this.#u32(r)),
++			// (u32 id, u32 pages) -> i32 id of a new one
++			map_resize: (id: number, pages: number) => then(this.#call(R_RESIZE, new Enc().u32(id).u32(pages)), (r) => r.linux ? -r.linux : this.#u32(r)),
++			// (u32 id, u32 first, u32 n, u32 *out) -> i32 how many
++			map_pages: (id: number, first: number, n: number, out: number) => !this.#inside(out >>>= 0, 4 * (n >>>= 0)) ? -EFAULT :
++				then(this.#call(R_PAGES, new Enc().u32(id).u32(first)), (r) => {
++					if (r.linux) return -r.linux;
++					const got = Math.min(n, this.#u32(r));
++					this.#u8.set(r.data.subarray(4, 4 + 4 * got), out);
++					return got;
++				}),
++			// (u32 id, u32 how: 0 unmap, 1 write, 2 write and wait) -> i32
++			map_end: (id: number, how: number) => then(this.#call(how ? R_SYNC : R_UNMAP, how ? new Enc().u32(id).u32(how - 1) : new Enc().u32(id)), (r) => -(r.linux ?? 0)),
+ 		};
+ 	}
+ 

@@ -1,0 +1,69 @@
+wasm: kwprog: shared memory that stays mapped in the process
+
+A shared mapping was taken out of the process again once its pages were known, as only
+the program uses them. With KW_PROG_MAP_KEEP it stays and the program can ask for its
+address there, to give it to a system call.
+
+Upstream-Status: Pending
+---
+--- a/arch/wasm/kernel/kwprog.c
++++ b/arch/wasm/kernel/kwprog.c
+@@ -476,6 +476,7 @@
+ 	u32 id;
+ 	u32 n;
+ 	bool write;
++	unsigned long kept;	/* its address in the process, if it stays there (KW_PROG_MAP_KEEP) */
+ 	struct page *pages[];
+ };
+ 
+@@ -1418,6 +1419,13 @@
+ 	return 0;
+ }
+ 
++/*
++ * In @prot: the memory stays in the process too, so that a system call can be
++ * given an address in it. The program asks for that with KW_PROG_MAP_ADDRESS.
++ */
++#define KW_PROG_MAP_KEEP	BIT(31)
++#define KW_PROG_MAP_ADDRESS	U32_MAX
++
+ /* @file: for anonymous memory NULL. It is not kept if this fails. */
+ static long kw_prog_shared_new(struct kw_prog *p, struct file *file, u32 prot, u32 flags, u32 n, u64 page)
+ {
+@@ -1439,7 +1447,10 @@
+ 		return addr;
+ 	}
+ 	err = kw_prog_shared_pages(m, addr, n);
+-	vm_munmap(addr, (unsigned long)n * PAGE_SIZE);
++	if (!err && (prot & KW_PROG_MAP_KEEP))
++		m->kept = addr;
++	else
++		vm_munmap(addr, (unsigned long)n * PAGE_SIZE);
+ 	if (err) {
+ 		m->write = false;
+ 		kw_prog_shared_free(m);
+@@ -1511,7 +1522,10 @@
+ 	p = kw_prog_first(p);
+ 	mutex_lock(&p->maps_lock);
+ 	m = kw_prog_shared_find(p, id);
+-	if (m && first < m->n) {
++	if (m && first == KW_PROG_MAP_ADDRESS && m->kept && room >= 2) {
++		put_unaligned_le64(m->kept, to);
++		n = 2;
++	} else if (m && first < m->n) {
+ 		n = min(m->n - first, room);
+ 		for (u32 i = 0; i < n; i++)
+ 			put_unaligned_le32((u32)(unsigned long)page_address(m->pages[first + i]), to + i);
+@@ -1540,8 +1554,11 @@
+ 		}
+ 	}
+ 	mutex_unlock(&p->maps_lock);
+-	if (m && end)
++	if (m && end) {
++		if (m->kept)
++			vm_munmap(m->kept, (unsigned long)m->n * PAGE_SIZE);
+ 		kw_prog_shared_free(m);
++	}
+ 	if (file) {
+ 		err = vfs_fsync(file, 0);
+ 		fput(file);
