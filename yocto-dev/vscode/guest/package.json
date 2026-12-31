@@ -1,0 +1,22 @@
+{
+	"name": "guest",
+	"displayName": "Guest",
+	"description": "The files and terminals of the Linux guest in the page that opened this window",
+	"publisher": "meta-unkernel",
+	"version": "1.0.0",
+	"license": "MIT",
+	"engines": { "vscode": "^1.80.0" },
+	"browser": "./extension.js",
+	"activationEvents": ["onFileSystem:guest", "onStartupFinished", "onTerminalProfile:guest.shell"],
+	"capabilities": { "virtualWorkspaces": true, "untrustedWorkspaces": { "supported": true } },
+	"contributes": {
+		"commands": [{ "command": "guest.terminal", "title": "New Terminal", "category": "Guest" },
+			{ "command": "guest.build", "title": "Build the Image (yocto-build)", "category": "Guest", "icon": "$(play)", "enablement": "guest.builds" }],
+		"menus": { "editor/title": [{ "command": "guest.build", "group": "navigation", "when": "guest.builds && resourceScheme == guest" }] },
+		"keybindings": [{ "command": "guest.terminal", "key": "ctrl+shift+`" },
+			{ "command": "guest.build", "key": "ctrl+shift+b", "when": "guest.builds" }],
+		"terminal": { "profiles": [{ "id": "guest.shell", "title": "Guest" }] },
+		"configurationDefaults": { "terminal.integrated.defaultProfile.linux": "Guest" },
+		"resourceLabelFormatters": [{ "scheme": "guest", "formatting": { "label": "${path}", "separator": "/", "workspaceSuffix": "guest" } }]
+	}
+}

@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>VS Code in the guest</title>
+<meta id="vscode-workbench-web-configuration">
+<link rel="stylesheet" href="out/vs/code/browser/workbench/workbench.css">
+</head>
+<body aria-label="">
+<script>
+// VS Code's web workbench as static files. Its files and terminals are the
+// guest's, through the extension in guest/ and the page that opened this one.
+// ?vm=<the page's channel>&dir=<path in the guest> (?folder= is the workbench's own)
+{
+  const q = new URLSearchParams(location.search), here = new URL(".", location.href);
+  document.getElementById("vscode-workbench-web-configuration").setAttribute("data-settings", JSON.stringify({
+    folderUri: { scheme: "guest", authority: q.get("vm") ?? "", path: q.get("dir") ?? "/home/user" },
+    additionalBuiltinExtensions: [{ scheme: here.protocol.slice(0, -1), authority: here.host, path: here.pathname + "guest" }],
+    // What code-server's workbench wants to be told.
+    userDataPath: "/", isEnabledFileDownloads: true, isEnabledFileUploads: true, isEnabledFileCache: false, isEnabledCoderGettingStarted: false,
+    productConfiguration: { nameShort: "Code", nameLong: "Code - OSS", enableTelemetry: false },
+    configurationDefaults: {
+      "security.workspace.trust.enabled": false,
+      "workbench.startupEditor": "none",
+      "telemetry.telemetryLevel": "off",
+      "chat.disableAIFeatures": true,
+      "files.associations": { "*.bb": "shellscript", "*.bbappend": "shellscript", "*.bbclass": "shellscript", "*.inc": "shellscript" },
+    },
+  }));
+  globalThis._VSCODE_FILE_ROOT = here.href + "out/";
+}
+</script>
+<script type="module" src="out/nls.messages.js"></script>
+<script type="module" src="out/vs/code/browser/workbench/workbench.js"></script>
+</body>
+</html>
