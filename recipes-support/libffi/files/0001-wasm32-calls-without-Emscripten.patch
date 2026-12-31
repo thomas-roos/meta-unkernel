@@ -1,0 +1,237 @@
+wasm32: calls without Emscripten
+
+FFI_WASM32 is the ABI for hosts without Emscripten, but was not implemented. A call in
+WebAssembly names the function's type, so the types that can be called are in the code:
+up to 24 arguments of 32 bits, and up to 3 of any kind. ffi_prep_cif() fails for others.
+Closures fail, as they need new code.
+
+Upstream-Status: Pending
+---
+--- a/src/closures.c
++++ b/src/closures.c
+@@ -31,7 +31,7 @@
+ #define _GNU_SOURCE 1
+ #endif
+ 
+-#ifndef __EMSCRIPTEN__
++#ifndef __wasm__
+ 
+ #include <fficonfig.h>
+ #include <ffi.h>
+@@ -1461,4 +1461,4 @@
+ #endif /* FFI_CLOSURES */
+ 
+ #endif /* NetBSD with PROT_MPROTECT */
+-#endif /* __EMSCRIPTEN__ */
++#endif /* __wasm__ */
+--- a/src/wasm/ffi.c
++++ b/src/wasm/ffi.c
+@@ -31,6 +31,191 @@
+ #include <stdlib.h>
+ #include <stdint.h>
+ 
++#ifndef __EMSCRIPTEN__
++/*
++ * FFI_WASM32: without a JavaScript host. A call in WebAssembly names the type
++ * of the function, so each type that is called has to be here in the code:
++ * those with up to MAX_ARGS arguments of 32 bits, and those with up to 3 of any
++ * kind. ffi_prep_cif() fails for others, for structures and for varargs.
++ * ffi_prep_closure_loc() always fails, as a closure needs new code.
++ */
++#include <string.h>
++#include "ffi_common.h"
++
++#define MAX_ARGS 24
++
++/* What WebAssembly has: i32, i64, f32, f64. */
++typedef uint32_t t0;
++typedef uint64_t t1;
++typedef float t2;
++typedef double t3;
++enum { NONE = 4, BAD };
++
++static int
++kind (const ffi_type *t)
++{
++  switch (t->type)
++    {
++    case FFI_TYPE_VOID:
++      return NONE;
++    case FFI_TYPE_INT:
++    case FFI_TYPE_UINT8:
++    case FFI_TYPE_SINT8:
++    case FFI_TYPE_UINT16:
++    case FFI_TYPE_SINT16:
++    case FFI_TYPE_UINT32:
++    case FFI_TYPE_SINT32:
++    case FFI_TYPE_POINTER:
++      return 0;
++    case FFI_TYPE_UINT64:
++    case FFI_TYPE_SINT64:
++      return 1;
++    case FFI_TYPE_FLOAT:
++      return 2;
++    case FFI_TYPE_DOUBLE:
++      return 3;
++    default:
++      return BAD;
++    }
++}
++
++ffi_status FFI_HIDDEN
++ffi_prep_cif_machdep (ffi_cif *cif)
++{
++  unsigned int kinds = 0;
++
++  if (cif->abi != FFI_WASM32)
++    return FFI_BAD_ABI;
++  if (kind (cif->rtype) == BAD || cif->nargs > MAX_ARGS)
++    return FFI_BAD_TYPEDEF;
++  for (unsigned int i = 0; i < cif->nargs; i++)
++    {
++      int k = kind (cif->arg_types[i]);
++
++      if (k >= NONE || (k && cif->nargs > 3))
++        return FFI_BAD_TYPEDEF;
++      if (i < 3)
++        kinds |= k << (2 * i);
++    }
++  /* The kinds of the arguments, and that of the result. */
++  cif->flags = kinds | kind (cif->rtype) << 8;
++  return FFI_OK;
++}
++
++ffi_status FFI_HIDDEN
++ffi_prep_cif_machdep_var (ffi_cif *cif, unsigned int nfixedargs,
++                          unsigned int ntotalargs)
++{
++  return FFI_BAD_ABI;
++}
++
++union value { t0 v0; t1 v1; t2 v2; t3 v3; };
++
++#define V(i, k) a[i].v##k
++#define EACH1(M, ...) M (0, __VA_ARGS__) M (1, __VA_ARGS__) M (2, __VA_ARGS__) M (3, __VA_ARGS__)
++#define EACH2(M, ...) M (0, __VA_ARGS__) M (1, __VA_ARGS__) M (2, __VA_ARGS__) M (3, __VA_ARGS__)
++#define EACH3(M, ...) M (0, __VA_ARGS__) M (1, __VA_ARGS__) M (2, __VA_ARGS__) M (3, __VA_ARGS__)
++#define CASE1(x, R, S) case x: S ((R (*) (t##x)) fn) (V (0, x)); break;
++#define CASE2(x, y, R, S) case x | y << 2: S ((R (*) (t##x, t##y)) fn) (V (0, x), V (1, y)); break;
++#define CASE2S(y, R, S) EACH1 (CASE2, y, R, S)
++#define CASE3(x, y, z, R, S) case x | y << 2 | z << 4: \
++  S ((R (*) (t##x, t##y, t##z)) fn) (V (0, x), V (1, y), V (2, z)); break;
++#define CASE3S(y, z, R, S) EACH1 (CASE3, y, z, R, S)
++#define CASE3SS(z, R, S) EACH2 (CASE3S, z, R, S)
++
++/* n arguments of 32 bits. */
++#define P4 t0, t0, t0, t0
++#define P8 P4, P4
++#define P16 P8, P8
++#define A1(i) V (i, 0)
++#define A2(i) A1 (i), A1 (i + 1)
++#define A3(i) A2 (i), A1 (i + 2)
++#define A4(i) A2 (i), A2 (i + 2)
++#define A8(i) A4 (i), A4 (i + 4)
++#define A16(i) A8 (i), A8 (i + 8)
++#define WORDS(n, R, S, TYPES, ...) case n: S ((R (*) TYPES) fn) (__VA_ARGS__); break;
++
++#define CALLS(R, S)                                                           \
++  switch (cif->nargs)                                                         \
++    {                                                                         \
++    case 0: S ((R (*) (void)) fn) (); break;                                  \
++    case 1: switch (kinds) { EACH1 (CASE1, R, S) } break;                     \
++    case 2: switch (kinds) { EACH2 (CASE2S, R, S) } break;                    \
++    case 3: switch (kinds) { EACH3 (CASE3SS, R, S) } break;                   \
++    WORDS (4, R, S, (P4), A4 (0))                                             \
++    WORDS (5, R, S, (P4, t0), A4 (0), A1 (4))                                 \
++    WORDS (6, R, S, (P4, t0, t0), A4 (0), A2 (4))                             \
++    WORDS (7, R, S, (P4, t0, t0, t0), A4 (0), A3 (4))                         \
++    WORDS (8, R, S, (P8), A8 (0))                                             \
++    WORDS (9, R, S, (P8, t0), A8 (0), A1 (8))                                 \
++    WORDS (10, R, S, (P8, t0, t0), A8 (0), A2 (8))                            \
++    WORDS (11, R, S, (P8, t0, t0, t0), A8 (0), A3 (8))                        \
++    WORDS (12, R, S, (P8, P4), A8 (0), A4 (8))                                \
++    WORDS (13, R, S, (P8, P4, t0), A8 (0), A4 (8), A1 (12))                   \
++    WORDS (14, R, S, (P8, P4, t0, t0), A8 (0), A4 (8), A2 (12))               \
++    WORDS (15, R, S, (P8, P4, t0, t0, t0), A8 (0), A4 (8), A3 (12))           \
++    WORDS (16, R, S, (P16), A16 (0))                                          \
++    WORDS (17, R, S, (P16, t0), A16 (0), A1 (16))                             \
++    WORDS (18, R, S, (P16, t0, t0), A16 (0), A2 (16))                         \
++    WORDS (19, R, S, (P16, t0, t0, t0), A16 (0), A3 (16))                     \
++    WORDS (20, R, S, (P16, P4), A16 (0), A4 (16))                             \
++    WORDS (21, R, S, (P16, P4, t0), A16 (0), A4 (16), A1 (20))                \
++    WORDS (22, R, S, (P16, P4, t0, t0), A16 (0), A4 (16), A2 (20))            \
++    WORDS (23, R, S, (P16, P4, t0, t0, t0), A16 (0), A4 (16), A3 (20))        \
++    WORDS (24, R, S, (P16, P8), A16 (0), A8 (16))                             \
++    default: abort ();                                                        \
++    }
++
++void
++ffi_call (ffi_cif *cif, void (*fn) (void), void *rvalue, void **avalue)
++{
++  unsigned int kinds = cif->flags & 0xff;
++  union value a[MAX_ARGS], r;
++
++  for (unsigned int i = 0; i < cif->nargs; i++)
++    switch (cif->arg_types[i]->type)
++      {
++      case FFI_TYPE_UINT8: a[i].v0 = *(uint8_t *) avalue[i]; break;
++      case FFI_TYPE_SINT8: a[i].v0 = *(int8_t *) avalue[i]; break;
++      case FFI_TYPE_UINT16: a[i].v0 = *(uint16_t *) avalue[i]; break;
++      case FFI_TYPE_SINT16: a[i].v0 = *(int16_t *) avalue[i]; break;
++      default: memcpy (a + i, avalue[i], cif->arg_types[i]->size);
++      }
++
++  switch (cif->flags >> 8)
++    {
++    case NONE: CALLS (void, ) return;
++    case 0: CALLS (t0, r.v0 =) break;
++    case 1: CALLS (t1, r.v1 =) break;
++    case 2: CALLS (t2, r.v2 =) break;
++    case 3: CALLS (t3, r.v3 =) break;
++    }
++  /* A smaller integer comes as an ffi_arg, extended already by who returned it. */
++  if (rvalue)
++    memcpy (rvalue, &r, cif->rtype->size < 4 ? 4 : cif->rtype->size);
++}
++
++void *
++ffi_closure_alloc (size_t size, void **code)
++{
++  return *code = malloc (size);
++}
++
++void
++ffi_closure_free (void *closure)
++{
++  free (closure);
++}
++
++ffi_status
++ffi_prep_closure_loc (ffi_closure *closure, ffi_cif *cif,
++                      void (*fun) (ffi_cif *, void *, void **, void *),
++                      void *user_data, void *codeloc)
++{
++  return FFI_BAD_ABI;
++}
++
++#else
+ #include <emscripten/emscripten.h>
+ 
+ #ifdef DEBUG_F
+@@ -1113,3 +1298,5 @@
+   return ffi_prep_closure_loc_js(closure, cif, (void *)fun, user_data,
+                                      codeloc);
+ }
++
++#endif /* __EMSCRIPTEN__ */
+--- a/src/wasm/ffitarget.h
++++ b/src/wasm/ffitarget.h
+@@ -43,7 +43,7 @@
+ typedef enum ffi_abi {
+   FFI_FIRST_ABI = 0,
+ #if __SIZEOF_POINTER__ == 4
+-  FFI_WASM32, // "raw", no structures, varargs, or closures (not implemented!)
++  FFI_WASM32, // without Emscripten: no structures or varargs, and closures fail
+   FFI_WASM32_EMSCRIPTEN, // structures, varargs, and split 64-bit params
+ #elif __SIZEOF_POINTER__ == 8
+   FFI_WASM64,
