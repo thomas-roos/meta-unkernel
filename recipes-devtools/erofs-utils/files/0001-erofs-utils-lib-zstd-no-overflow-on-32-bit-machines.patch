@@ -1,0 +1,22 @@
+From: Thomas Roos <thomas@roosesweb.de>
+Subject: [PATCH] erofs-utils: lib: zstd: no overflow on 32-bit machines
+
+libzstd_compress_destsize() estimates the next input size with
+dstsize * m, both size_t. With 32 bits this overflows for physical
+clusters of 64 KiB and more. The estimate is then too small, so each
+step is one byte ahead of the last, and mkfs.erofs seems to hang.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+--- a/lib/compressor_libzstd.c
++++ b/lib/compressor_libzstd.c
+@@ -76,7 +76,7 @@
+ 			 * Estimate needed input prefix size based on current
+ 			 * compression ratio.
+ 			 */
+-			m = (dstsize * m) / csize;
++			m = (u64)dstsize * m / csize;
+ 		} else {
+ doesnt_fit:
+ 			/* Doesn't fit */
