@@ -1,0 +1,19 @@
+alsa-symbols.h: aliases by the compiler for WebAssembly
+
+The assembler for WebAssembly accepts ".set name,real" and makes no symbol of it, so half of
+the library's functions are missing in it.
+
+Upstream-Status: Pending
+---
+--- a/include/alsa-symbols.h
++++ b/include/alsa-symbols.h
+@@ -58,6 +58,9 @@
+ #define use_default_symbol_version(real, name, version) \
+ 	__asm__ (".weak " ASM_NAME(#name)); \
+ 	__asm__ (ASM_NAME(#name) " = " ASM_NAME(#real))
++#elif defined(__wasm__)
++#define use_default_symbol_version(real, name, version) \
++	extern __typeof (real) name __attribute__((weak, alias(#real)))
+ #else
+ #define use_default_symbol_version(real, name, version) \
+ 	__asm__ (".weak " ASM_NAME(#name)); \

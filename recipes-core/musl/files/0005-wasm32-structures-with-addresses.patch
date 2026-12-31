@@ -1,0 +1,398 @@
+wasm32: system calls whose structures hold addresses of arrays
+
+The kernel gets a copy of a call's structure, but an address in it is one of the
+program's own memory, where the kernel cannot read. The ioctl()s of graphics devices are
+full of these, and a socket's filter is one. The arrays go through a buffer now that is
+mapped in the process and that the program reaches as shared memory, so it needs
+-mshared-mmap. Weston and Mesa use the virtual GPU with this, libudev its monitor.
+
+Also let prctl(PR_SET_PDEATHSIG) through: udevd's workers end without it.
+
+Upstream-Status: Inappropriate [part of the port in 0001]
+---
+--- a/src/internal/wasm32/syscall.c
++++ b/src/internal/wasm32/syscall.c
+@@ -257,6 +257,9 @@
+ #pragma weak __wasm_shared_unmap
+ #pragma weak __wasm_shared_sync
+ #pragma weak __wasm_shared_resize
++#pragma weak __wasm_drm_ioctl
++#pragma weak __wasm_drm_after_fork
++#pragma weak __wasm_socket_filter
+ #define IS_SHARED(at) (&__wasm_map_table && (size_t)(at) >> 31)
+ 
+ static size_t grow(size_t n)
+@@ -875,6 +878,7 @@
+ 	if (*name) __wasm_syscall(SYS_prctl, PR_SET_NAME, (uint32_t)name, 0, 0, 0, 0);
+ 	pid = 0;
+ 	taken = 0;
++	if (&__wasm_map_table) __wasm_drm_after_fork();
+ 	for (int i = 1; i < _NSIG; i++)
+ 		if ((caught | kept) & BIT(i)) pp_sigaction(i, kept & BIT(i) ? PP_SIG_KEEP : PP_SIG_CATCH);
+ 	for (int i = 0; i < WASM_FDS; i++)
+@@ -1026,7 +1030,18 @@
+ 		if (r >= 0 && b == F_SETFD) mark(a, c & FD_CLOEXEC);
+ 		if (b == F_DUPFD || b == F_DUPFD_CLOEXEC) mark(r, b == F_DUPFD_CLOEXEC);
+ 		return r;
++	case SYS_setsockopt:
++		/* shortcut: in a program without shared memory this fails with EFAULT. */
++		if (b == SOL_SOCKET && (c == SO_ATTACH_FILTER || c == SO_ATTACH_REUSEPORT_CBPF) && e == 8 && &__wasm_map_table)
++			return __wasm_socket_filter(a, c, P(d));
++		return LINUX(nr, a, b, c, d, e);
+ 	case SYS_ioctl:
++		if ((b >> 8 & 255) == 'd' && b >> 30 && &__wasm_map_table) {
++			r = __wasm_drm_ioctl(a, b, P(c));
++			/* PRIME_HANDLE_TO_FD: the handle, flags, and the new descriptor */
++			if (!r && (b & 255) == 0x2D) mark(((int *)P(c))[2], ((int *)P(c))[1] & O_CLOEXEC);
++			return r;
++		}
+ 		r = do_ioctl(a, b, c);
+ 		if (!r && (b == FIOCLEX || b == FIONCLEX)) mark(a, b == FIOCLEX);
+ 		return r;
+@@ -1053,7 +1068,7 @@
+ 		case PR_GET_NAME: case PR_SET_NAME: break;
+ 		case PR_SET_KEEPCAPS: case PR_GET_KEEPCAPS: case PR_CAPBSET_READ: case PR_CAPBSET_DROP: case PR_CAP_AMBIENT:
+ 		case PR_SET_SECUREBITS: case PR_GET_SECUREBITS: case PR_SET_NO_NEW_PRIVS: case PR_GET_NO_NEW_PRIVS:
+-		case PR_SET_CHILD_SUBREAPER: case PR_SET_DUMPABLE: case PR_GET_DUMPABLE: return LINUX(nr, a, b, c, d, e);
++		case PR_SET_PDEATHSIG: case PR_SET_CHILD_SUBREAPER: case PR_SET_DUMPABLE: case PR_GET_DUMPABLE: return LINUX(nr, a, b, c, d, e);
+ 		default: return -EINVAL;
+ 		}
+ 		/* The process is the kernel's, and it has the name. */
+--- a/src/internal/wasm32/unkernel-linux.h
++++ b/src/internal/wasm32/unkernel-linux.h
+@@ -45,6 +45,9 @@
+  * many, at most `n`. `map_resize` makes a new one of the same file, for mremap(). `map_end`: 0 give it back, 1 its pages are to be written
+  * to the file, 2 and wait for that. Errors are negative.
+  */
++/* `prot`: the kernel keeps it in the process, where ul_map_pages() from UL_MAP_ADDRESS tells the address of it (2 words). */
++#define UL_MAP_KEEP 0x80000000u
++#define UL_MAP_ADDRESS ~0u
+ UL_IMPORT("map") int32_t ul_map(int32_t fd, uint32_t prot, uint32_t flags, uint32_t pages, uint64_t page);
+ UL_IMPORT("map_resize") int32_t ul_map_resize(uint32_t id, uint32_t pages);
+ UL_IMPORT("map_pages") int32_t ul_map_pages(uint32_t id, uint32_t first, uint32_t n, uint32_t *out);
+--- a/src/internal/wasm32/wasm.h
++++ b/src/internal/wasm32/wasm.h
+@@ -64,6 +64,11 @@
+ /* src/mman/wasm32/shared.c, if the program is linked with -mshared-mmap: addresses from 2 GiB are not of its memory. */
+ extern unsigned *__wasm_map_table;
+ hidden long __wasm_shared_map(size_t, int, int, int, unsigned long);
++hidden int __wasm_shared_id(size_t);
++hidden long __wasm_drm_ioctl(int, unsigned, void *);
++hidden void __wasm_drm_after_fork(void);
++struct sock_fprog;
++hidden long __wasm_socket_filter(int, int, const struct sock_fprog *);
+ hidden long __wasm_shared_unmap(size_t, size_t);
+ hidden long __wasm_shared_sync(size_t, size_t, int);
+ hidden long __wasm_shared_resize(size_t, size_t, size_t, int);
+--- a/src/mman/wasm32/indirect.c
++++ b/src/mman/wasm32/indirect.c
+@@ -0,0 +1,256 @@
++/*
++ * System calls whose structures hold addresses of arrays: ioctl() for graphics
++ * devices, and a socket's filter. The kernel cannot reach such an array in a
++ * WebAssembly program's memory. It can in memory that is mapped in the process:
++ * the arrays go through such a buffer.
++ */
++#include <drm/drm.h>
++#include <drm/virtgpu_drm.h>
++#include <errno.h>
++#include <linux/filter.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/socket.h>
++#include "syscall.h"
++#include "../../internal/wasm32/wasm.h"
++#include "../../internal/wasm32/unkernel-linux.h"
++
++#define ONE 255
++/* An array: where its address is, where its length (ONE: 1), and the size of an element. */
++struct array { unsigned char nr, at, count, size; };
++#define A(nr, type, ptr, n, size) { (nr) & 255, offsetof(struct type, ptr), offsetof(struct type, n), size }
++static const struct array arrays[] = {
++	A(0xA0, drm_mode_card_res, fb_id_ptr, count_fbs, 4),
++	A(0xA0, drm_mode_card_res, crtc_id_ptr, count_crtcs, 4),
++	A(0xA0, drm_mode_card_res, connector_id_ptr, count_connectors, 4),
++	A(0xA0, drm_mode_card_res, encoder_id_ptr, count_encoders, 4),
++	A(0xA2, drm_mode_crtc, set_connectors_ptr, count_connectors, 4),
++	A(0xA4, drm_mode_crtc_lut, red, gamma_size, 2),
++	A(0xA4, drm_mode_crtc_lut, green, gamma_size, 2),
++	A(0xA4, drm_mode_crtc_lut, blue, gamma_size, 2),
++	A(0xA5, drm_mode_crtc_lut, red, gamma_size, 2),
++	A(0xA5, drm_mode_crtc_lut, green, gamma_size, 2),
++	A(0xA5, drm_mode_crtc_lut, blue, gamma_size, 2),
++	A(0xA7, drm_mode_get_connector, encoders_ptr, count_encoders, 4),
++	A(0xA7, drm_mode_get_connector, modes_ptr, count_modes, sizeof(struct drm_mode_modeinfo)),
++	A(0xA7, drm_mode_get_connector, props_ptr, count_props, 4),
++	A(0xA7, drm_mode_get_connector, prop_values_ptr, count_props, 8),
++	A(0xAA, drm_mode_get_property, values_ptr, count_values, 8),
++	A(0xAA, drm_mode_get_property, enum_blob_ptr, count_enum_blobs, sizeof(struct drm_mode_property_enum)),
++	A(0xAC, drm_mode_get_blob, data, length, 1),
++	A(0xB1, drm_mode_fb_dirty_cmd, clips_ptr, num_clips, sizeof(struct drm_clip_rect)),
++	A(0xB5, drm_mode_get_plane_res, plane_id_ptr, count_planes, 4),
++	A(0xB6, drm_mode_get_plane, format_type_ptr, count_format_types, 4),
++	A(0xB9, drm_mode_obj_get_properties, props_ptr, count_props, 4),
++	A(0xB9, drm_mode_obj_get_properties, prop_values_ptr, count_props, 8),
++	A(0xBC, drm_mode_atomic, objs_ptr, count_objs, 4),
++	A(0xBC, drm_mode_atomic, count_props_ptr, count_objs, 4),
++	/* The sum of the latter. */
++	A(0xBC, drm_mode_atomic, props_ptr, flags, 4),
++	A(0xBC, drm_mode_atomic, prop_values_ptr, flags, 8),
++	A(0xBD, drm_mode_create_blob, data, length, 1),
++	A(0xC3, drm_syncobj_wait, handles, count_handles, 4),
++	A(0xC4, drm_syncobj_array, handles, count_handles, 4),
++	A(0xC5, drm_syncobj_array, handles, count_handles, 4),
++	A(0xCA, drm_syncobj_timeline_wait, handles, count_handles, 4),
++	A(0xCA, drm_syncobj_timeline_wait, points, count_handles, 8),
++	A(0xCB, drm_syncobj_timeline_array, handles, count_handles, 4),
++	A(0xCB, drm_syncobj_timeline_array, points, count_handles, 8),
++	A(0xCD, drm_syncobj_timeline_array, handles, count_handles, 4),
++	A(0xCD, drm_syncobj_timeline_array, points, count_handles, 8),
++	/* shortcut: a driver's own are virtio-gpu's, the only one that unkernel has. */
++	A(0x42, drm_virtgpu_execbuffer, command, size, 1),
++	A(0x42, drm_virtgpu_execbuffer, bo_handles, num_bo_handles, 4),
++	A(0x42, drm_virtgpu_execbuffer, in_syncobjs, num_in_syncobjs, sizeof(struct drm_virtgpu_execbuffer_syncobj)),
++	A(0x42, drm_virtgpu_execbuffer, out_syncobjs, num_out_syncobjs, sizeof(struct drm_virtgpu_execbuffer_syncobj)),
++	{ 0x43, offsetof(struct drm_virtgpu_getparam, value), ONE, 4 },
++	A(0x49, drm_virtgpu_get_caps, addr, size, 1),
++	A(0x4A, drm_virtgpu_resource_create_blob, cmd, cmd_size, 1),
++	A(0x4B, drm_virtgpu_context_init, ctx_set_params, num_params, sizeof(struct drm_virtgpu_context_set_param)),
++};
++#define IOWR(nr, size) (3u << 30 | (size) << 16 | 'd' << 8 | (nr))
++
++/* Buffers that no call uses now. In a fork()ed child they are not mapped, see __wasm_drm_after_fork(). */
++#define BUFFER (512u << 10)
++static struct buffer { struct buffer *next; uint64_t kernel; char *data; } *spare;
++
++static struct buffer *get(size_t size)
++{
++	struct buffer *b = 0;
++	unsigned words[2];
++	long at;
++
++	if (size <= BUFFER) {
++		size = BUFFER;
++		__wasm_memory_lock();
++		b = spare;
++		if (b) spare = b->next;
++		__wasm_memory_unlock();
++		if (b) return b;
++	}
++	at = __wasm_shared_map(size + 4096, PROT_READ | PROT_WRITE | UL_MAP_KEEP, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
++	if ((unsigned long)at > -4096ul) return 0;
++	b = (void *)at;
++	if (ul_map_pages(__wasm_shared_id(at), UL_MAP_ADDRESS, 2, words) != 2) {
++		__wasm_shared_unmap(at, size + 4096);
++		return 0;
++	}
++	b->data = (char *)b + 4096;
++	b->kernel = (words[0] | (uint64_t)words[1] << 32) + 4096;
++	return b;
++}
++static void put(struct buffer *b, size_t size)
++{
++	if (size > BUFFER) {
++		__wasm_shared_unmap((size_t)b, size + 4096);
++		return;
++	}
++	__wasm_memory_lock();
++	b->next = spare;
++	spare = b;
++	__wasm_memory_unlock();
++}
++hidden void __wasm_drm_after_fork(void)
++{
++	spare = 0;
++}
++
++static long call(int fd, unsigned cmd, void *to, size_t size)
++{
++	return ul_call(SYS_ioctl, ul_imm(fd), ul_imm(cmd), ((struct ul_arg){ UL_INOUT, size, (uint32_t)to }));
++}
++
++/* Those with a size_t, a pointer or a long, which have twice the size for the kernel: the arrays are `n` pairs of length and address. */
++static long wide(int fd, unsigned nr, uint64_t *k, unsigned head, unsigned n, void *lens[], char *to[])
++{
++	size_t had[3], size = 0;
++	struct buffer *b;
++	long r;
++
++	for (unsigned i = 0; i < n; i++) {
++		had[i] = to[i] ? *(size_t *)lens[i] : 0;
++		if (had[i] > BUFFER / 4) return -EINVAL;
++	}
++	b = get(BUFFER);
++	if (!b) return -ENOMEM;
++	for (unsigned i = 0; i < n; i++) {
++		k[head + 2 * i] = had[i];
++		k[head + 2 * i + 1] = had[i] ? b->kernel + size : 0;
++		size += had[i];
++	}
++	r = call(fd, IOWR(nr, (head + 2 * n) * 8), k, (head + 2 * n) * 8);
++	size = 0;
++	for (unsigned i = 0; i < n && !r; i++) {
++		uint64_t len = k[head + 2 * i];
++		if (had[i]) memcpy(to[i], b->data + size, len < had[i] ? len : had[i]);
++		*(size_t *)lens[i] = len;
++		size += had[i];
++	}
++	put(b, BUFFER);
++	return r;
++}
++
++hidden long __wasm_drm_ioctl(int fd, unsigned cmd, void *arg)
++{
++	unsigned nr = cmd & 255, size = cmd >> 16 & 0x3fff;
++	_Alignas(8) char s[256];
++	const struct array *end = arrays + sizeof(arrays) / sizeof(*arrays), *a = arrays;
++	struct { char *p; size_t size; } part[4];
++	uint64_t total = 0;
++	unsigned n = 0, at = 0;
++	struct buffer *b;
++	long r;
++
++	if (nr == 0 && size == sizeof(struct drm_version)) {
++		struct drm_version *v = arg;
++		uint64_t k[8] = { 0 };
++
++		r = wide(fd, nr, k, 2, 3, (void *[]){ &v->name_len, &v->date_len, &v->desc_len }, (char *[]){ v->name, v->date, v->desc });
++		if (!r) memcpy(v, k, 12);
++		return r;
++	}
++	if (nr == 1 && size == sizeof(struct drm_unique)) {
++		struct drm_unique *u = arg;
++		uint64_t k[2];
++
++		return wide(fd, nr, k, 0, 1, (void *[]){ &u->unique_len }, (char *[]){ u->unique });
++	}
++	if (nr == 0x3A) {
++		union drm_wait_vblank *v = arg;
++		uint64_t k[3] = { 0, v->request.signal };
++
++		memcpy(k, v, 8);
++		r = call(fd, IOWR(nr, sizeof(k)), k, sizeof(k));
++		memcpy(v, k, 8);
++		v->reply.tval_sec = k[1];
++		v->reply.tval_usec = k[2];
++		return r;
++	}
++
++	while (a < end && a->nr != nr) a++;
++	if (a == end || size > sizeof(s)) return call(fd, cmd, arg, size);
++
++	memcpy(s, arg, size);
++	for (; a + n < end && a[n].nr == nr; n++) {
++		uint64_t p = 0;
++		uint32_t count = 1;
++
++		/* An older program's structure can be shorter. */
++		if (a[n].at + 8 <= size) memcpy(&p, s + a[n].at, 8);
++		if (a[n].count != ONE) memcpy(&count, s + a[n].count, 4);
++		if (nr == 0xBC && n >= 2) {
++			uint64_t sum = 0;
++			for (size_t i = 0; part[1].p && i < part[1].size / 4; i++) sum += ((uint32_t *)part[1].p)[i];
++			if (sum > BUFFER) return -EINVAL;
++			count = sum;
++		}
++		part[n].p = (void *)(uintptr_t)p;
++		part[n].size = p ? (uint64_t)count * a[n].size > 1u << 30 ? 1u << 30 : count * a[n].size : 0;
++		total += part[n].size + 7 & ~7u;
++	}
++	if (!total) return call(fd, cmd, arg, size);
++	if (total > 64u << 20) return -EINVAL;
++	b = get(total);
++	if (!b) return -ENOMEM;
++	for (unsigned i = 0; i < n; i++) {
++		uint64_t p = b->kernel + at;
++
++		if (!part[i].size) continue;
++		memcpy(b->data + at, part[i].p, part[i].size);
++		memcpy(s + a[i].at, &p, 8);
++		at += part[i].size + 7 & ~7u;
++	}
++	r = call(fd, cmd, s, size);
++	at = 0;
++	for (unsigned i = 0; i < n; i++) {
++		if (!part[i].size) continue;
++		/* The commands for the GPU are the largest, and only read. */
++		if (nr != 0x42 || i) memcpy(part[i].p, b->data + at, part[i].size);
++		memcpy(s + a[i].at, (char *)arg + a[i].at, 8);
++		at += part[i].size + 7 & ~7u;
++	}
++	memcpy(arg, s, size);
++	put(b, total);
++	return r;
++}
++
++/* setsockopt() with a program for the socket: SO_ATTACH_FILTER and the like. */
++hidden long __wasm_socket_filter(int fd, int name, const struct sock_fprog *f)
++{
++	size_t size = f->len * sizeof(*f->filter);
++	struct buffer *b;
++	uint64_t k[2];
++	long r;
++
++	if (!f->len || !f->filter) return -EINVAL;
++	b = get(size);
++	if (!b) return -ENOMEM;
++	memcpy(b->data, f->filter, size);
++	k[0] = f->len;
++	k[1] = b->kernel;
++	r = ul_call(SYS_setsockopt, ul_imm(fd), ul_imm(SOL_SOCKET), ul_imm(name), ul_in(k, sizeof(k)), ul_imm(sizeof(k)));
++	put(b, size);
++	return r;
++}
+--- a/src/mman/wasm32/shared.c
++++ b/src/mman/wasm32/shared.c
+@@ -24,6 +24,9 @@
+ static struct shared { unsigned at, n, left; int id; } *list;
+ static int used;
+ 
++/* A program that can share memory can use the GPU: this has indirect.c in it. */
++__attribute__((used)) static long (*const drm)(int, unsigned, void *) = __wasm_drm_ioctl;
++
+ /* The addresses for the mapping `id`, or what went wrong. */
+ static long place(int id, unsigned count)
+ {
+@@ -82,6 +85,17 @@
+ 	return place(ul_map(fd, prot, flags, count, page), count);
+ }
+ 
++hidden int __wasm_shared_id(size_t addr)
++{
++	int id = 0;
++
++	__wasm_memory_lock();
++	for (int i = 0; i < used; i++)
++		if (list[i].at == (addr - BASE) >> 12) id = list[i].id;
++	__wasm_memory_unlock();
++	return id;
++}
++
+ hidden long __wasm_shared_unmap(size_t addr, size_t n)
+ {
+ 	unsigned at = (addr - BASE) >> 12, end = at + n / 4096 + !!(n % 4096);
+@@ -122,8 +136,8 @@
+ 
+ hidden long __wasm_shared_resize(size_t addr, size_t old, size_t n, int flags)
+ {
+-	unsigned at = (addr - BASE) >> 12, count = n / 4096 + !!(n % 4096), had = old / 4096 + !!(old % 4096);
+-	int id = 0;
++	unsigned count = n / 4096 + !!(n % 4096), had = old / 4096 + !!(old % 4096);
++	int id;
+ 	long r;
+ 
+ 	if (addr % 4096 || !count || flags & MREMAP_FIXED) return -EINVAL;
+@@ -134,10 +148,7 @@
+ 	}
+ 	/* shortcut: always moves, and only a whole mapping from its start grows. */
+ 	if (!(flags & MREMAP_MAYMOVE)) return -ENOMEM;
+-	__wasm_memory_lock();
+-	for (int i = 0; i < used; i++)
+-		if (list[i].at == at) id = list[i].id;
+-	__wasm_memory_unlock();
++	id = __wasm_shared_id(addr);
+ 	if (!id) return -EFAULT;
+ 	r = place(ul_map_resize(id, count), count);
+ 	if ((unsigned long)r <= -4096ul) __wasm_shared_unmap(addr, old);

@@ -11,6 +11,7 @@ LIC_FILES_CHKSUM = "file://LICENSE;md5=05d0d46dac54122fe5d835918f47428f \
 "
 
 SRC_URI = "git://github.com/WebAssembly/binaryen.git;protocol=https;nobranch=1;tag=version_${PV} \
+           file://0001-Add-a-pass-for-pages-of-a-second-memory.patch \
            file://run-ptest \
 "
 SRCREV = "96cb28d3fa8d8a3cb2165579b1543f8f19eeea5f"
@@ -25,6 +26,8 @@ do_install_ptest() {
     cp -R --no-preserve=ownership ${S}/check.py ${S}/CHANGELOG.md ${S}/scripts ${S}/test ${D}${PTEST_PATH}/
     # What runs in a browser or needs a compiler.
     rm -rf ${D}${PTEST_PATH}/test/emscripten ${D}${PTEST_PATH}/test/unit
+    # For its developers, with bash.
+    rm -f ${D}${PTEST_PATH}/scripts/clang-*-diff.sh
 }
 
 RDEPENDS:${PN}-ptest += "python3-core python3-difflib python3-json python3-multiprocessing python3-shell"

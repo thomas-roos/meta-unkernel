@@ -1,0 +1,48 @@
+wasm32: programs without fork()
+
+Asyncify makes functions two to three times slower, and in a large program with calls
+through pointers it takes nearly all of them. GZDoom has fork() in its crash handler and
+setjmp() in libvpx, and needs neither.
+
+Upstream-Status: Inappropriate [part of the port in 0001]
+---
+--- /dev/null
++++ b/crt/wasm32/nofork.c
+@@ -0,0 +1,37 @@
++/*
++ * Linked by wasm32's clang (meta-unkernel's clang-cross) with -mno-fork, for a
++ * program that needs neither fork() nor longjmp(): none of its functions has to
++ * go through Asyncify then (setjmp.c). fork() fails, and an error for which a
++ * library uses longjmp() ends the program.
++ */
++#include <errno.h>
++#include <setjmp.h>
++#include <stdlib.h>
++#include <unistd.h>
++#include "../../src/internal/wasm32/wasm.h"
++
++long __wasm_fork(void)
++{
++	return -ENOSYS;
++}
++
++int setjmp(jmp_buf e)
++{
++	return 0;
++}
++int _setjmp(jmp_buf e) __attribute__((alias("setjmp")));
++
++int sigsetjmp(sigjmp_buf e, int savemask)
++{
++	return 0;
++}
++int __sigsetjmp(sigjmp_buf e, int savemask) __attribute__((alias("sigsetjmp")));
++
++_Noreturn void longjmp(jmp_buf e, int v)
++{
++	static const char text[] = "musl-wasm: longjmp() in a program linked with -mno-fork\n";
++
++	write(2, text, sizeof(text) - 1);
++	abort();
++}
++_Noreturn void _longjmp(jmp_buf, int) __attribute__((alias("longjmp")));

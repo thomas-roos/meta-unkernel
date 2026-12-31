@@ -18,8 +18,8 @@ tiny_strip_rootfs() {
 	cd ${IMAGE_ROOTFS} || exit 1
 	rm -rf usr/lib/opkg var run usr/bin/update-alternatives usr/bin/flock usr/bin/flock.util-linux \
 		etc/busybox.links etc/init.d etc/default etc/timestamp etc/version
-	# A static busybox leaves nothing that needs the C library.
-	if ! readelf -l bin/busybox | grep -q INTERP; then
+	# A static busybox, as every WebAssembly program is one, leaves nothing that needs the C library.
+	if ! readelf -l bin/busybox 2>/dev/null | grep -q INTERP; then
 		rm -f usr/lib/libc.so lib/ld-musl-* etc/ld-musl-*
 	fi
 }

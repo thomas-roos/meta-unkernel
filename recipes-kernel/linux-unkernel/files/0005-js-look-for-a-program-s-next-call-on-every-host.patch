@@ -1,0 +1,84 @@
+js: look for a program's next call on every host, and up to 32 CPUs
+
+With spinUs a program and the kernel look for each other's next step before
+they sleep: a small system call then takes 0.33 us instead of 2.7. That was
+only so while the host had more cores than the guest has CPUs and programs,
+those that sleep too, and never where the guest has all of the host's CPUs.
+Both sides look less often while it is in vain, so the rule is not needed.
+Host with 2 cores, guest with 2 CPUs: 8 programs that make calls 2.46 -> 0.6 s,
+4 of those next to 4 that compute 1.85 -> 1.05 s, 8 that compute unchanged.
+
+The command line did not set spinUs at all.
+
+MAX_CPUS was 16, but the kernel can have 32.
+
+At least 16 idle workers are kept, whatever the number of CPUs: the commands of a
+pipeline are forked and then replaced by execve(), which takes more workers than
+there are commands, and a new one takes 25 ms. 4 CPUs, before -> after: "echo |
+cat" 3.4 -> 1.2 ms, "true | true" 5.3 -> 1.9, "echo | cat | cat | cat" 12 -> 2.5. The
+host needs some 290 MB more for 30 s after such a burst.
+
+Upstream-Status: Pending
+---
+--- a/js/cli.ts
++++ b/js/cli.ts
+@@ -831,7 +831,7 @@
+ 		camera: camera.option,
+ 		vsock: !flag("no-vsock"),
+ 		shm: flag("shm") || flag("wasi"),
+-		wasmPrograms: !flag("no-wasm-programs"),
++		wasmPrograms: flag("no-wasm-programs") ? false : { spinUs: 20 },
+ 		serial: flag("serial") ? { attach: [new FakeSerialBackend()] } : undefined,
+ 		bluetooth: flag("bluetooth") ? { attach: new VirtualLeController({ central: new FakeGattCentral([fakeDemoPeripheral()]), address: "02:6B:77:62:74:01", label: "Fake Bluetooth" }) } : undefined,
+ 		usb: flag("usb") ? { attach: [new FakeUsbBackend()] } : undefined,
+--- a/js/core/cpu.ts
++++ b/js/core/cpu.ts
+@@ -32,7 +32,7 @@
+  * arch/wasm/configs/kw_smp.config): a kernel asked for more is offered
+  * this many.
+  */
+-export const MAX_CPUS = 16;
++export const MAX_CPUS = 32;
+ 
+ /**
+  * Why a kernel runs on fewer CPUs than asked for: more than MAX_CPUS
+--- a/js/core/instance.ts
++++ b/js/core/instance.ts
+@@ -295,9 +295,8 @@
+ 	 * so many microseconds before they sleep, as long as that is not in vain: a
+ 	 * call then takes 0.3 to 0.8 us instead of 2.5, on a host with idle cores,
+ 	 * for a program that makes one call after another, and both cores are busy
+-	 * meanwhile. Not for a program that starts while the host has no more cores
+-	 * than the guest has CPUs and programs and one more, or does not say
+-	 * (navigator.hardwareConcurrency).
++	 * meanwhile. Both look less often while that is in vain. Not on a host
++	 * with one core, or that does not say (navigator.hardwareConcurrency).
+ 	 */
+ 	wasmPrograms?: boolean | { max?: number; spinUs?: number };
+ 	/**
+--- a/js/core/prog-serve.ts
++++ b/js/core/prog-serve.ts
+@@ -37,9 +37,9 @@
+  * Workers kept for the next program, for so long (ms), and only with a memory of at most so many pages of 64 KiB: a
+  * worker holds what its last program had until the engine looks, which without another program it does not do. A new
+  * one takes some 25 ms more to start. One for each CPU: with fewer, short programs started on all CPUs at once took
+- * 0.65 ms each instead of 0.2 (16 CPUs). Zig's programs begin with 257 pages, a stack of 16 MiB.
++ * 0.65 ms each instead of 0.2 (16 CPUs). And 16 at least: a pipeline of four commands took 12 ms with 4, 2.5 with 16. Zig's programs begin with 257 pages, a stack of 16 MiB.
+  */
+-const IDLE_WORKERS = 4, IDLE_WORKERS_MAX = 32, IDLE_MS = 30000, IDLE_PAGES = 512;
++const IDLE_WORKERS = 16, IDLE_WORKERS_MAX = 32, IDLE_MS = 30000, IDLE_PAGES = 512;
+ 
+ /**
+  * V8 13.6 (Node 24) may free the machine code between wasm and an imported
+@@ -372,9 +372,9 @@
+ 					this.#opts.died();
+ 				},
+ 			};
+-			// Not where a thread that looks takes the core of the one it looks for.
++			// Both sides look less often while that is in vain, so it only costs where one core is all there is.
+ 			const cores = (globalThis as { navigator?: { hardwareConcurrency?: number } }).navigator?.hardwareConcurrency ?? 0;
+-			const spinUs = cores > this.#opts.cpus + this.#served.size + 1 ? this.#opts.spinUs ?? 0 : 0;
++			const spinUs = cores > 1 ? this.#opts.spinUs ?? 0 : 0;
+ 			const start: DirectStart = {
+ 				t: "start-direct", module: compiled.module,
+ 				...(compiled.memory && { memoryType: { initial: compiled.memory.initial, ...(compiled.memory.maximum === undefined ? {} : { maximum: compiled.memory.maximum }) } }),

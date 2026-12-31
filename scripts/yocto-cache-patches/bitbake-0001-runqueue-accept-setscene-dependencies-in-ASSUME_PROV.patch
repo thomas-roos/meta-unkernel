@@ -1,0 +1,41 @@
+From: Thomas Roos <thomas@roosesweb.de>
+Subject: [PATCH] runqueue: accept setscene dependencies in ASSUME_PROVIDED
+
+A target in ASSUME_PROVIDED has an empty list of providers. All other
+places in this file check for that, but build_scenequeue_data() and
+sq_build_taskdepdata() take the first entry:
+
+  File "bitbake/lib/bb/runqueue.py", line 3092, in build_scenequeue_data
+    depfn = rqdata.taskData[mc].build_targets[depname][0]
+  IndexError: list index out of range
+
+OE-Core's do_package_setscene depends on virtual/fakeroot-native, so
+this happens with that one in ASSUME_PROVIDED. The second place is only
+reached when do_package_setscene runs, e.g. after another part of the recipe
+could not be used.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+--- a/lib/bb/runqueue.py
++++ b/lib/bb/runqueue.py
+@@ -2885,7 +2885,8 @@
+             realtid = tid + "_setscene"
+             idepends = self.rqdata.taskData[mc].taskentries[realtid].idepends
+             for (depname, idependtask) in idepends:
+-                if depname not in self.rqdata.taskData[mc].build_targets:
++                # No provider: it is in ASSUME_PROVIDED.
++                if not self.rqdata.taskData[mc].build_targets.get(depname):
+                     continue
+ 
+                 depfn = self.rqdata.taskData[mc].build_targets[depname][0]
+@@ -3086,7 +3087,8 @@
+         sqdata.sq_harddeps_rev[tid] = set()
+         for (depname, idependtask) in idepends:
+ 
+-            if depname not in rqdata.taskData[mc].build_targets:
++            # No provider: it is in ASSUME_PROVIDED.
++            if not rqdata.taskData[mc].build_targets.get(depname):
+                 continue
+ 
+             depfn = rqdata.taskData[mc].build_targets[depname][0]

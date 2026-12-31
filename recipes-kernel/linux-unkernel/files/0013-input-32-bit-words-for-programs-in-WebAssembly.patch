@@ -1,0 +1,26 @@
+input: the bits of a device in 32-bit words for a program in WebAssembly
+
+sysfs has what a device can do as words of a long. udev reads them with its own long, 32
+bits in a WebAssembly program, and took the mouse for a keyboard. For other 32-bit
+programs the kernel does this already (in_compat_syscall()); that is not true here, as
+these programs use the 64-bit calls and structures otherwise.
+
+Upstream-Status: Pending
+---
+--- a/drivers/input/input-compat.c
++++ b/drivers/input/input-compat.c
+@@ -101,8 +101,13 @@
+ 			 bool skip_empty)
+ {
+ 	int len = 0;
++	/* A WebAssembly program: its long has 32 bits, though all else is as for 64. */
++	bool words = in_compat_syscall();
+ 
+-	if (in_compat_syscall()) {
++#ifdef CONFIG_KWPROG
++	words |= !!current->thread.prog;
++#endif
++	if (words) {
+ 		u32 dword = bits >> 32;
+ 		if (dword || !skip_empty)
+ 			len += snprintf(buf, buf_size, "%x ", dword);

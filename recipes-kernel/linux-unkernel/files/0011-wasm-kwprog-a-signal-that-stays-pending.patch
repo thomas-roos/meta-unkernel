@@ -1,0 +1,52 @@
+wasm: kwprog: a signal that stays pending, for signalfd()
+
+A program keeps by itself which signals it blocks, and the kernel notes all it catches, so
+none was ever pending. A program can ask now to have one really blocked, which is what a
+signalfd() reads.
+
+Upstream-Status: Pending
+---
+--- a/arch/wasm/kernel/kwprog.c
++++ b/arch/wasm/kernel/kwprog.c
+@@ -346,6 +346,7 @@
+ 	struct mutex maps_lock;
+ 	u32 map_id;		/* the last one's */
+ 	atomic64_t signals;	/* @alone: those that came, and the program has not taken; its threads look here */
++	u64 kept;		/* @alone: blocked for a signalfd(), see kw_prog_sigaction() */
+ 	bool ticked;		/* @alone: this thread's timer (KW_PROG_SIGTIMER) */
+ 	/* @alone: where the answer to the request is made, its length (0: not a request), and where it goes, in the window. */
+ 	u32 body, body_len, body_to;
+@@ -1769,13 +1770,18 @@
+ 	return p->spawn_err;
+ }
+ 
+-/* What a signal does: 0 its default, 1 nothing, 2 it is noted for the program (kw_prog_signal()). */
++/*
++ * What a signal does: 0 its default, 1 nothing, 2 it is noted for the program
++ * (kw_prog_signal()), 3 it is blocked, so that it stays for a signalfd().
++ */
+ static long kw_prog_sigaction(struct kw_prog *p, u32 sig, u32 how)
+ {
+ 	struct k_sigaction act = {};
++	sigset_t set;
+ 	int err;
+ 
+-	if (how > 2)
++	/* The other threads have all of them blocked, always. */
++	if (how > 3 || (how == 3 && p != kw_prog_first(p)))
+ 		return -EINVAL;
+ 	/* A fault is the kernel's here, and never the program's. */
+ 	if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP || sig == SIGSYS)
+@@ -1785,6 +1791,12 @@
+ 	err = do_sigaction(sig, &act, NULL);
+ 	if (!err && how != 2)
+ 		atomic64_andnot(BIT_ULL(sig - 1), &kw_prog_first(p)->signals);
++	if (!err && (how == 3) != !!(p->kept & BIT_ULL(sig - 1))) {
++		siginitset(&set, 0);
++		sigaddset(&set, sig);
++		sigprocmask(how == 3 ? SIG_BLOCK : SIG_UNBLOCK, &set, NULL);
++		p->kept ^= BIT_ULL(sig - 1);
++	}
+ 	return err;
+ }
+ 

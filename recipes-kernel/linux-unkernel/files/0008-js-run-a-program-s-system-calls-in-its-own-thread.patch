@@ -1,0 +1,353 @@
+js: run a program's system calls in its own thread
+
+The host's part of kwprog.lend=1 (0007): the worker of a program gets an instance of the
+kernel, and prog-lend.wat takes the CPU for a call without any JavaScript. The imports of
+the kernel that only the CPU's own worker serves are asked of that one.
+
+The idea, and the two halves that this puts together, are from unkernel's own pull requests
+446, 454, 455, 460 and 470 by pi0x: a program that is its CPU while it computes, and calls
+without a wakeup. That a task which waits has another thread switch for it is as in
+tombl/linux. Looking for the wakeup first is as in unkernel's pull request 501 by quake,
+but in the task and not in the idle loop.
+
+Upstream-Status: Pending
+---
+--- a/js/core/cpu.ts
++++ b/js/core/cpu.ts
+@@ -340,6 +340,19 @@
+ 		// kwblk on this CPU: reads of F_ANY_CPU disks, served here; anything
+ 		// else goes back to the kernel, which hands it to CPU 0.
+ 		wasm_driver_block_submit: (req: bigint): number => blocks.submit(dv(), u8(), req, (msg) => port.post({ t: "log", msg: `CPU ${cpu}: ${msg}` })),
++		/** A program's thread that runs as this CPU asks for an import that only this thread serves (prog-worker.ts, borrower()). */
++		wasm_lend_rpc(args: bigint): void {
++			const at = Number(args), v = dv(), n = v.getUint32(at + 4, true), big = v.getUint32(at + 8, true);
++			const { module: m, name } = (kernelImports ??= WebAssembly.Module.imports(module))[v.getUint32(at, true)]!, f = imports[m]![name];
++			if (typeof f !== "function") throw new Error(`unkernel: CPU ${cpu} has no import ${m}.${name}`);
++			const r = (f as (...a: unknown[]) => unknown)(...Array.from({ length: n }, (_, i) => {
++				const a = v.getBigInt64(at + 24 + 8 * i, true);
++				return (big >> i) & 1 ? a : Number(a);
++			}));
++			const w = dv(); // the call may have grown the memory
++			w.setUint32(at + 12, typeof r === "bigint" ? 1 : 0, true);
++			w.setBigInt64(at + 16, BigInt((r ?? 0) as number | bigint), true);
++		},
+ 		// A task started on a fresh stack on another CPU: its old one here never runs again.
+ 		wasm_stack_drop(task: bigint): void {
+ 			dropStack(resumers, task);
+@@ -371,6 +384,8 @@
+ 			return parked;
+ 		}),
+ 	};
++	/** For wasm_lend_rpc(). */
++	let kernelImports: WebAssembly.ModuleImportDescriptor[] | undefined;
+ 	const imports: Record<string, Record<string, unknown>> = { env: { memory }, unkernel, wasi_snapshot_preview1: wasi };
+ 	for (const imp of WebAssembly.Module.imports(module)) {
+ 		const mod = (imports[imp.module] ??= {});
+--- a/js/core/kernel.ts
++++ b/js/core/kernel.ts
+@@ -608,6 +608,7 @@
+ 		this.prog = new ProgHost({
+ 			enabled: !!opts.wasmPrograms, ...(typeof opts.wasmPrograms === "object" ? opts.wasmPrograms : {}), cpus: opts.cpus ?? 1,
+ 			memory: () => this.memory, supported: () => !this.memory64, log: this.log, spawnWasi: opts.spawnWasi,
++			...(WebAssembly.Module.exports(opts.module).some((e) => e.name === "kw_prog_borrow") && { kernel: opts.module }),
+ 			raise: () => this.raiseIrq(IRQ_PROG), raiseCall: () => this.raiseIrq(IRQ_PROG_CALL), clockOffset: () => this.sharedClock(),
+ 		});
+ 		this.virtio = new VirtioHost({ memory: () => this.memory, raise: () => this.raiseIrq(IRQ_VIRTIO), log: this.log });
+--- /dev/null
++++ b/js/core/prog-lend.wat
+@@ -0,0 +1,30 @@
++;; SPDX-License-Identifier: MIT
++;; Between prog-shim.wat and prog-worker.ts: a system call that the program's own thread runs in the kernel,
++;; as the CPU that its task is on and that the task has lent (kwprog.c, enum kw_lend). No JavaScript on that way.
++(module
++  (import "lend" "kernel" (memory $k 1 65536 shared))
++  (import "lend" "gate" (memory $g 1 1 shared))
++  (import "lend" "chan" (global $chan i32))
++  (import "lend" "in" (global $in i32))
++  (import "lend" "out" (global $out i32))
++  (import "lend" "borrow" (func $borrow (param i64) (result i32)))
++  (import "lend" "hop" (func $slow_hop (param i32)))
++  (import "lend" "handed" (func $handed))
++  (import "lend" "enter" (func $slow_enter))
++  (import "lend" "leave" (func $slow_leave))
++  (func (export "enter")
++    (if (i32.ne (i32.atomic.rmw.cmpxchg $g (i32.const 0) (global.get $out) (global.get $in)) (global.get $out))
++      (then (call $slow_enter))))
++  (func (export "leave")
++    (if (i32.ne (i32.atomic.rmw.cmpxchg $g (i32.const 0) (global.get $in) (global.get $out)) (global.get $in))
++      (then (call $slow_leave))))
++  (func (export "hop") (param $last i32)
++    (if (i32.eqz (local.get $last)) (then
++        (if (i32.eq (i32.atomic.rmw.cmpxchg $k offset=72 (global.get $chan) (i32.const 1) (i32.const 2)) (i32.const 1)) (then
++          (i32.atomic.store $k (global.get $chan) (i32.add (i32.atomic.load $k (global.get $chan)) (i32.const 1)))
++          (if (call $borrow (i64.extend_i32_u (global.get $chan)))
++            (then (call $handed))
++            (else
++              (i32.atomic.store $k offset=72 (global.get $chan) (i32.const 1))))
++          (return)))))
++    (call $slow_hop (local.get $last))))
+--- a/js/core/prog-serve.ts
++++ b/js/core/prog-serve.ts
+@@ -96,6 +96,8 @@
+ 	spawn: (() => WasiProgramEndpoint) | undefined;
+ 	/** The compiled module of a program. */
+ 	compiled: (id: number) => Compiled | undefined;
++	/** The kernel, if it lends its CPUs to the programs' threads (kwprog.c, enum kw_lend). */
++	kernel?: WebAssembly.Module;
+ 	/** Raise WASM_IRQ_PROG_CALL. */
+ 	raise: () => void;
+ 	/** Raise WASM_IRQ_PROG: a program's worker died. */
+@@ -350,8 +352,10 @@
+ 				bytes.fill(0);
+ 				bytes.set(window.subarray(0, ARGS_HEADER + argvLen + envLen), WINDOW);
+ 			}
++			// A memory, as prog-lend.wat uses it too.
++			const gateMemory = shared ? new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }) : undefined;
+ 			const s: Served = {
+-				worker, program, ctl: new Int32Array(memory.buffer, channel, WINDOW >> 2), channel, ...(shared && { gate: new Int32Array(new SharedArrayBuffer(4)) }),
++				worker, program, ctl: new Int32Array(memory.buffer, channel, WINDOW >> 2), channel, ...(shared && gateMemory && { gate: new Int32Array(gateMemory.buffer, 0, 1) }),
+ 				bytes, at: at + args, pa: pa + args, va: va + BigInt(args), len: len - args, call, clock, name: new TextDecoder().decode(end < 0 ? strings : strings.subarray(0, end)),
+ 			};
+ 			this.#setClock(s);
+@@ -376,10 +380,10 @@
+ 			const cores = (globalThis as { navigator?: { hardwareConcurrency?: number } }).navigator?.hardwareConcurrency ?? 0;
+ 			const spinUs = cores > 1 ? this.#opts.spinUs ?? 0 : 0;
+ 			const start: DirectStart = {
+-				t: "start-direct", module: compiled.module,
++				t: "start-direct", module: compiled.module, ...(shared && this.#opts.kernel && { kernel: this.#opts.kernel }),
+ 				...(compiled.memory && { memoryType: { initial: compiled.memory.initial, ...(compiled.memory.maximum === undefined ? {} : { maximum: compiled.memory.maximum }) } }),
+ 				name: s.name, program, ...(of && { thread: arg! }),
+-				memory, channel, ...(shared ? { gate: s.gate!.buffer as SharedArrayBuffer } : { bell: this.bell!.buffer as SharedArrayBuffer }),
++				memory, channel, ...(shared ? { gate: s.gate!.buffer as SharedArrayBuffer, gateMemory: gateMemory! } : { bell: this.bell!.buffer as SharedArrayBuffer }),
+ 				spinUs, clock: shared || !clock ? clock : CLOCK, clocksource: { timeOrigin: performance.timeOrigin, offset: this.#opts.clockOffset().buffer as SharedArrayBuffer },
+ 				window: { pa: s.at, va: s.va, len: s.len },
+ 				args: { pa: at + ARGS_HEADER, argc, argvLen, envc, envLen, cwd: cwd <= 4 ? cwd : 0 },
+--- a/js/core/prog-shim.build.mjs
++++ b/js/core/prog-shim.build.mjs
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+-// Assembles prog-tramp.wat, prog-shim.wat and prog-keep.wat with Binaryen's wasm-as and
++// Assembles prog-tramp.wat, prog-shim.wat, prog-keep.wat and prog-lend.wat with Binaryen's wasm-as and
+ // embeds them in prog-shim.ts, so that the SDK runs from source:
+ //
+ //   node js/core/prog-shim.build.mjs [--check] [WASM_AS]
+@@ -81,7 +81,7 @@
+ }
+ const out = `// SPDX-License-Identifier: MIT
+ // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+-// Generated from prog-tramp.wat, prog-shim.wat and prog-keep.wat by prog-shim.build.mjs; do not edit.
++// Generated from prog-tramp.wat, prog-shim.wat, prog-keep.wat and prog-lend.wat by prog-shim.build.mjs; do not edit.
+ 
+ /** @internal What a program imports (prog-tramp.wat), base64. */
+ export const progTrampWasm =${assemble("prog-tramp.wat")};
+@@ -91,6 +91,9 @@
+ 
+ /** @internal What keeps V8's wrappers of the shim's imports (prog-keep.wat), base64. */
+ export const progKeepWasm =${assemble("prog-keep.wat")};
++
++/** @internal Calls in the program's own thread (prog-lend.wat), base64. */
++export const progLendWasm =${assemble("prog-lend.wat")};
+ `;
+ rmSync(dir, { recursive: true });
+ const file = path.join(here, "prog-shim.ts");
+--- a/js/core/prog-shim.ts
++++ b/js/core/prog-shim.ts
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+-// Generated from prog-tramp.wat, prog-shim.wat and prog-keep.wat by prog-shim.build.mjs; do not edit.
++// Generated from prog-tramp.wat, prog-shim.wat, prog-keep.wat and prog-lend.wat by prog-shim.build.mjs; do not edit.
+ 
+ /** @internal What a program imports (prog-tramp.wat), base64. */
+ export const progTrampWasm =
+@@ -148,3 +148,10 @@
+ export const progKeepWasm =
+ 	"AGFzbQEAAAABEQRgAX8AYAAAYAF8AXxgAAF8AjoFA2hvcANob3AAAANob3AFZW50ZXIAAQNob3AFbGVhdmUAAQNob3ADY3B1AAIDaG9wBmN5Y2xlcwADAwIB" +
+ 	"AAcHAQNydW4ABQonASUAA0BBABAAEAEQAkQAAAAAAAAAABADGhAEGiAAQQFrIgANAAsL";
++
++/** @internal Calls in the program's own thread (prog-lend.wat), base64. */
++export const progLendWasm =
++	"AGFzbQEAAAABDQNgAABgAX8AYAF+AX8ChgEKBGxlbmQGa2VybmVsAgMBgIAEBGxlbmQEZ2F0ZQIDAQEEbGVuZARjaGFuA38ABGxlbmQCaW4DfwAEbGVuZANv" +
++	"dXQDfwAEbGVuZAZib3Jyb3cAAgRsZW5kA2hvcAABBGxlbmQGaGFuZGVkAAAEbGVuZAVlbnRlcgAABGxlbmQFbGVhdmUAAAMEAwAAAQcXAwVlbnRlcgAFBWxl" +
++	"YXZlAAYDaG9wAAcKbQMVAEEAIwIjAf5IQgEAIwJHBEAQAwsLFQBBACMBIwL+SEIBACMBRwRAEAQLCz8AIABFBEAjAEEBQQL+SAJIQQFGBEAjACMA/hACAEEB" +
++	"av4XAgAjAK0QAARAEAIFIwBBAf4XAkgLDwsLIAAQAQs=";
+--- a/js/core/prog.ts
++++ b/js/core/prog.ts
+@@ -102,6 +102,8 @@
+ 	spawnWasi?: () => WasiProgramEndpoint;
+ 	/** Raise WASM_IRQ_PROG_CALL. */
+ 	raiseCall?: () => void;
++	/** ProgServerOptions'. */
++	kernel?: WebAssembly.Module;
+ 	/** ProgServerOptions.clockOffset. */
+ 	clockOffset: () => Float64Array;
+ }
+@@ -130,7 +132,7 @@
+ 	constructor(opts: ProgHostOptions) {
+ 		this.#opts = opts;
+ 		this.server = new ProgServer({
+-			memory: opts.memory, log: opts.log, spawn: opts.spawnWasi, max: opts.max, spinUs: opts.spinUs, cpus: opts.cpus,
++			memory: opts.memory, log: opts.log, spawn: opts.spawnWasi, max: opts.max, spinUs: opts.spinUs, cpus: opts.cpus, kernel: opts.kernel,
+ 			compiled: (id) => this.#progs.get(id)?.compiled, raise: () => opts.raiseCall?.(), died: opts.raise, clockOffset: opts.clockOffset,
+ 		});
+ 	}
+@@ -162,6 +164,10 @@
+ 				this.#progs.delete(id);
+ 				if (p.compiled) this.#release(p.compiled);
+ 			},
++			// cpu.ts has it: no program's thread is CPU 0, whose thread this is.
++			wasm_lend_rpc: (): never => {
++				throw new Error("unkernel: CPU 0 is not lent");
++			},
+ 			...this.server.imports(),
+ 		};
+ 	}
+--- a/js/core/prog-worker.ts
++++ b/js/core/prog-worker.ts
+@@ -35,7 +35,7 @@
+ // and exit_group(134).
+ // Universal: no node: imports, no DOM.
+ 
+-import { progKeepWasm, progShimWasm, progTrampWasm } from "./prog-shim.ts";
++import { progKeepWasm, progLendWasm, progShimWasm, progTrampWasm } from "./prog-shim.ts";
+ import { directImports, type DirectCalls, type WasiProgramPort } from "./wasi-program.ts";
+ import { endedBy, threadCpuUs, WASI_MEMORY } from "./wasi-common.ts";
+ 
+@@ -73,6 +73,9 @@
+ 
+ /** @internal The program and where things are, for its worker. */
+ export interface DirectStart {
++	/** ProgServerOptions.kernel, and the memory that `gate` is in. */
++	kernel?: WebAssembly.Module;
++	gateMemory?: WebAssembly.Memory;
+ 	t: "start-direct";
+ 	module: WebAssembly.Module;
+ 	/** env.memory's limits when the module imports one. */
+@@ -246,6 +249,39 @@
+ const constant = (value: number | bigint): WebAssembly.Global =>
+ 	new WebAssembly.Global({ value: typeof value === "bigint" ? "i64" : "i32" } as WebAssembly.GlobalDescriptor, value);
+ 
++/**
++ * This thread's instance of the kernel, for calls that it runs itself as the CPU of its task (kwprog.c,
++ * enum kw_lend; the idea and most of what it needs are from pi0x's pull requests 446 to 470 of unkernel).
++ */
++let borrow: ((channel: bigint) => number) | undefined, lendModule: WebAssembly.Module | undefined;
++/** Of the program that runs now: its channel, and the kernel's monotonic clock in ns. */
++let lentChannel = 0, monotonicNs: () => number;
++/** Of the channel (kwprog.c, struct kw_prog_chan): enum kw_lend, and where the CPU's own thread sleeps. */
++const LEND = 72, LEND_SP = 88, LEND_WORD = 96, LEND_IN = 2, LEND_RPC = 6;
++/** Its imports: the clock is here; what only the CPU's host serves is asked of the CPU's own thread (cpu.ts, wasm_lend_rpc()). */
++function borrower(module: WebAssembly.Module, memory: WebAssembly.Memory): typeof borrow {
++	const imports: Record<string, Record<string, unknown>> = {}, i32 = new Int32Array(memory.buffer), dv = new DataView(memory.buffer);
++	WebAssembly.Module.imports(module).forEach(({ module: m, name, kind }, id) => {
++		(imports[m] ??= {})[name] = kind === "memory" ? memory : name === "clock_time_get" ? (clock: number, _precision: bigint, at: number) => {
++			const ns = clock === 0 ? Date.now() * 1e6 : monotonicNs();
++			dv.setUint32(at, ns >>> 0, true);
++			dv.setUint32(at + 4, Math.floor(ns / 2 ** 32), true);
++			return 0;
++		} : (...args: (number | bigint)[]) => {
++			const lend = (lentChannel + LEND) >> 2, at = Number(dv.getBigUint64(lentChannel + LEND_SP, true)), word = Number(dv.getBigUint64(lentChannel + LEND_WORD, true)) >> 2;
++			dv.setUint32(at, id, true);
++			dv.setUint32(at + 4, args.length, true);
++			dv.setUint32(at + 8, args.reduce<number>((bits, a, i) => bits | (typeof a === "bigint" ? 1 << i : 0), 0), true);
++			args.forEach((a, i) => dv.setBigInt64(at + 24 + 8 * i, BigInt(a), true));
++			Atomics.store(i32, lend, LEND_RPC);
++			Atomics.notify(i32, word);
++			for (let v; (v = Atomics.load(i32, lend)) !== LEND_IN;) Atomics.wait(i32, lend, v);
++			const r = dv.getBigInt64(at + 16, true);
++			return dv.getUint32(at + 12, true) ? r : Number(r);
++		};
++	});
++	return new WebAssembly.Instance(module, imports as WebAssembly.Imports).exports.kw_prog_borrow as typeof borrow;
++}
+ /** @internal Run a program to its end. */
+ export function runDirect(start: DirectStart, port: WasiProgramPort): void {
+ 	const { module, memoryType, memory, channel, window, args } = start, { buffer } = memory;
+@@ -269,7 +305,7 @@
+ 	 * comes before or after the gate's atomic access, never between that and
+ 	 * `inside`: a builtin is called, and then a variable is set.
+ 	 */
+-	let inside = !gate;
++	let inside = !gate, lend: { enter: () => void; leave: () => void; hop: (last: number) => void } | undefined;
+ 	const enter = () => {
+ 		if (!gate) return;
+ 		if (Atomics.compareExchange(gate, 0, OUT, IN) !== OUT) throw new Error("unkernel: the program's gate is not open");
+@@ -296,6 +332,8 @@
+ 		settle(n);
+ 		enter();
+ 	};
++	/** This thread began the call, and gave it and the CPU back. */
++	const handed = (): void => answer(Atomics.load(ctl, req));
+ 	const hop = (last: number): void => {
+ 		const n = (Atomics.load(ctl, req) + 1) | 0;
+ 		// Never from within a call; and nothing comes after the last one.
+@@ -309,6 +347,10 @@
+ 		if (last) ended = true;
+ 		ring();
+ 		if (last) return leaveTo(SHUT);
++		answer(n);
++	};
++	/** Call `n` is posted, and the task sees to it. */
++	const answer = (n: number): void => {
+ 		answered(n);
+ 		if (Atomics.load(ctl, state) !== UNWINDS) return;
+ 		ctl[PAGES >> 2] = start.thread === undefined ? progMemory!.buffer.byteLength / 65536 : 0;
+@@ -319,7 +361,7 @@
+ 	};
+ 	/** A call of this file's own (writeCall()); its result. */
+ 	const call = (...args: [nr: 64n | 93n | 94n, a0: bigint, a1?: bigint, len?: number]): number => {
+-		if (!inside) enter();
++		if (gate ? Atomics.load(gate, 0) !== IN : !inside) enter();
+ 		writeCall(buffer, channel, ...args);
+ 		hop(args[0] === NR_write ? 0 : 1);
+ 		return ended ? 0 : result(buffer, channel);
+@@ -341,7 +383,8 @@
+ 		put64(at32, nr);
+ 		k32[(channel + COUNT) >>> 2] = 1;
+ 		k32[(channel + FAIL) >>> 2] = 0;
+-		hop(0);
++		if (lend) lend.hop(0);
++		else hop(0);
+ 		return new BigInt64Array(buffer, channel + CALL + CALL_RET, 1)[0]!;
+ 	};
+ 	let forget: (() => void) | undefined;
+@@ -414,6 +457,8 @@
+ 	// As the kernel's threads compute it (wasi.ts, cpu.ts), so that no clock is behind another.
+ 	const originDelta = performance.timeOrigin - start.clocksource.timeOrigin, offset = new Float64Array(start.clocksource.offset);
+ 	const cpu0 = threadCpuUs?.() ?? 0, time0 = performance.now();
++	monotonicNs = () => Math.round((performance.now() + originDelta + offset[0]!) * 1e6);
++	lentChannel = channel;
+ 	let run: () => void, broken: WebAssembly.Global, progMemory: WebAssembly.Memory | undefined;
+ 	try {
+ 		const { table, wasi } = spare ?? makeTramp();
+@@ -428,6 +473,12 @@
+ 		} as WebAssembly.Imports).exports;
+ 		progMemory = imported ?? program.memory as WebAssembly.Memory;
+ 		linux?.setMemory(progMemory);
++		if (start.kernel && start.gateMemory) {
++			borrow ??= borrower(start.kernel, memory);
++			lend = new WebAssembly.Instance(lendModule ??= new WebAssembly.Module(unbase64(progLendWasm)), {
++				lend: { kernel: memory, gate: start.gateMemory, chan: constant(channel), in: constant(IN), out: constant(OUT), borrow, hop, enter, leave, handed },
++			} as unknown as WebAssembly.Imports).exports as typeof lend;
++		}
+ 		const shimmed = new WebAssembly.Instance(start.program ? (sharedShim ??= new WebAssembly.Module(sharedShimBytes())) : (shim ??= new WebAssembly.Module(shimBytes())), {
+ 			hop: {
+ 				memory, channel: constant(channel), clock: constant(start.clock),
+@@ -438,6 +489,7 @@
+ 					// with spinUs both threads are busy at once. Without threadCpuUs all time counts.
+ 					cpu: (task) => Math.min(threadCpuUs ? (threadCpuUs() - cpu0) * 1000 + task : Infinity, (performance.now() - time0) * 1e6),
+ 				}),
++				...lend,
+ 			},
+ 			prog: { memory: progMemory },
+ 			tramp: { table },
+@@ -476,7 +528,7 @@
+ 	} catch (e) {
+ 		if (shut()) return; // it was ended, or it is the shim's trap after proc_exit()
+ 		try {
+-			if (!inside) enter();
++			if (gate ? Atomics.load(gate, 0) !== IN : !inside) enter();
+ 			// The engine's stack may have ended with a call half made: posted, but the bell did not ring;
+ 			ring();
+ 			if (ended) return leaveTo(SHUT);

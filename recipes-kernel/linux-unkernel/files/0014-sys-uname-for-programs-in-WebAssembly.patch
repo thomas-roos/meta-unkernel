@@ -1,0 +1,20 @@
+sys: uname() of a program in WebAssembly says wasm32
+
+It said aarch64, the machine of unkernel's other programs, also in an image that has none
+of them. An aarch64 program still gets aarch64.
+
+Upstream-Status: Pending
+---
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -1315,6 +1315,10 @@
+ 	(personality(current->personality) == PER_LINUX32 && \
+ 	 copy_to_user(name->machine, COMPAT_UTS_MACHINE, \
+ 		      sizeof(COMPAT_UTS_MACHINE)))
++#elif defined(CONFIG_KWPROG)
++#define override_architecture(name) \
++	(current->thread.prog && \
++	 copy_to_user(name->machine, "wasm32", sizeof("wasm32")))
+ #else
+ #define override_architecture(name)	0
+ #endif

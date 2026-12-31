@@ -11,7 +11,7 @@ BASE_DEFAULT_DEPS:wasm32 = "virtual/cross-cc virtual/libc"
 # TC_CXX_RUNTIME = "llvm" would do this too, but with a libgcc_s.so that has versions.
 PROVIDES:append:pn-compiler-rt:wasm32 = " libgcc"
 PREFERRED_PROVIDER_libgcc:wasm32 = "compiler-rt"
-RPROVIDES:compiler-rt:append:wasm32 = " libgcc"
+RPROVIDES:${PN}:append:pn-compiler-rt:wasm32 = " libgcc"
 # A program has it linked in, so the package for the image has no files. Recipes name it still.
 ALLOW_EMPTY:compiler-rt:pn-compiler-rt:wasm32 = "1"
 PACKAGECONFIG:pn-libcxx:wasm32 = "exceptions llvm-unwind"
@@ -63,7 +63,33 @@ do_configure:prepend:pn-openssl:wasm32() {
     export OPENSSL_LOCAL_CONFIG_DIR=${S}/wasm32
 }
 
-# libffi has WebAssembly only in a page with JavaScript, by Emscripten. Without it: no ctypes.
+# What these need in each program with them, see docs/webassembly-port-notes.md: buffers that another
+# process or the graphics card has too, or structures with addresses in them (libudev's socket
+# filter), and calls by pointers of another type.
+LDFLAGS:append:pn-eudev:wasm32 = " -mshared-mmap"
+LDFLAGS:append:pn-wayland:wasm32 = " -mshared-mmap"
+LDFLAGS:append:pn-libdrm:wasm32 = " -mshared-mmap"
+LDFLAGS:append:pn-glib-2.0:wasm32 = " -mcall-casts"
+
+# ICU makes assembly for ELF of its data. In a file of its own instead, and without uconv, which has more.
+EXTRA_OECONF:append:pn-icu:wasm32 = " --with-data-packaging=archive --disable-extras"
+TARGET_CXXFLAGS:append:pn-icu:wasm32 = ' -DICU_DATA_DIR=\""${datadir}/${BPN}/${PV}\""'
+do_compile:prepend:pn-icu:wasm32() {
+    # Its makefile writes there before it makes it.
+    mkdir -p ${B}/data/out/tmp
+}
+
+# Mesa takes intptr_t for int, which has the same size but is long here.
+CFLAGS:append:pn-mesa:wasm32 = " -Wno-error=format"
+
+# What rust-target-config.bbclass asks for, also for recipes that only could use Rust, such as Mesa.
+DATA_LAYOUT[wasm32] = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20"
+TARGET_ENDIAN[wasm32] = "little"
+TARGET_POINTER_WIDTH[wasm32] = "32"
+TARGET_C_INT_WIDTH[wasm32] = "32"
+MAX_ATOMIC_WIDTH[wasm32] = "64"
+
+# No closures in libffi, so no ctypes.
 DEPENDS:remove:pn-python3:wasm32 = "libffi"
 CACHED_CONFIGUREVARS:append:pn-python3:wasm32 = " py_cv_module__ctypes=n/a py_cv_module__ctypes_test=n/a"
 # These modules are part of the program, no files of their own.

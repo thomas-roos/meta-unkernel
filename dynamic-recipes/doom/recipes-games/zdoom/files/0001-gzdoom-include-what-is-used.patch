@@ -1,0 +1,76 @@
+Include what is used
+
+libstdc++ brings these with other headers, libc++ does not.
+
+Upstream-Status: Pending
+---
+--- a/libraries/ZWidget/src/window/sdl2/sdl2displaywindow.cpp
++++ b/libraries/ZWidget/src/window/sdl2/sdl2displaywindow.cpp
+@@ -1,6 +1,7 @@
+ 
+ #include "sdl2displaywindow.h"
+ #include <stdexcept>
++#include <cmath>
+ 
+ Uint32 SDL2DisplayWindow::PaintEventNumber = 0xffffffff;
+ bool SDL2DisplayWindow::ExitRunLoop;
+--- a/libraries/ZWidget/src/widgets/lineedit/lineedit.cpp
++++ b/libraries/ZWidget/src/widgets/lineedit/lineedit.cpp
+@@ -2,6 +2,7 @@
+ #include "widgets/lineedit/lineedit.h"
+ #include "core/utf8reader.h"
+ #include "core/colorf.h"
++#include <cstdlib>
+ 
+ LineEdit::LineEdit(Widget* parent) : Widget(parent)
+ {
+--- a/src/common/widgets/netstartwindow.h
++++ b/src/common/widgets/netstartwindow.h
+@@ -2,6 +2,7 @@
+ 
+ #include <zwidget/core/widget.h>
+ #include <stdexcept>
++#include <exception>
+ 
+ class TextLabel;
+ class PushButton;
+--- a/src/common/filesystem/source/filesystem.cpp
++++ b/src/common/filesystem/source/filesystem.cpp
+@@ -47,6 +47,7 @@
+ #include "fs_findfile.h"
+ #include "md5.hpp"
+ #include "fs_stringpool.h"
++#include <errno.h>
+ 
+ namespace FileSys {
+ 	
+--- a/src/common/filesystem/source/files_decompress.cpp
++++ b/src/common/filesystem/source/files_decompress.cpp
+@@ -48,6 +48,7 @@
+ #include "files_internal.h"
+ #include "ancientzip.h"
+ #include "fs_decompress.h"
++#include <exception>
+ 
+ namespace FileSys {
+ 	using namespace byteswap;
+--- a/src/common/filesystem/source/file_directory.cpp
++++ b/src/common/filesystem/source/file_directory.cpp
+@@ -39,6 +39,7 @@
+ #include "resourcefile.h"
+ #include "fs_findfile.h"
+ #include "fs_stringpool.h"
++#include <errno.h>
+ 
+ namespace FileSys {
+ 	
+--- a/src/common/platform/posix/sdl/i_system.cpp
++++ b/src/common/platform/posix/sdl/i_system.cpp
+@@ -66,6 +66,7 @@
+ #include "st_start.h"
+ #include "printf.h"
+ #include "launcherwindow.h"
++#include <cstdlib>
+ 
+ #ifndef NO_GTK
+ bool I_GtkAvailable ();

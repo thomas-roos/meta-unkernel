@@ -1,0 +1,458 @@
+wasm: kwprog: system calls in the program's own thread
+
+A program in WebAssembly runs in a thread of its own, and handed each system call to the
+thread of its CPU: 0.2 us for the smallest call, most of it for the way there and back.
+With kwprog.lend=1 the program's thread is that CPU while it does the call, with an instance
+of the kernel of its own: four wasm globals make a CPU, all else is in the shared memory.
+The CPU's own thread sleeps meanwhile. It still does what only it can: switch to another
+task, signals, calls that replace or end the process, and the imports of its host.
+
+A call that waits looks for up to spinUs whether it is woken before it sleeps, as that would
+cost two wakeups of threads.
+
+Medians in one system in turns, 24 CPUs, before -> after: 1,000,000 small calls 200 -> 80 ms,
+20,000 turns between two programs 120 -> 20 ms, 1000 MB through a pipe 160 -> 80 ms. Not on
+CPU 0, whose thread also serves the host.
+
+The idea, and the two halves that this puts together, are from unkernel's own pull requests
+446, 454, 455, 460 and 470 by pi0x: a program that is its CPU while it computes, and calls
+without a wakeup. That a task which waits has another thread switch for it is as in
+tombl/linux. Looking for the wakeup first is as in unkernel's pull request 501 by quake,
+but in the task and not in the idle loop.
+
+Upstream-Status: Pending
+---
+diff --git a/arch/wasm/Makefile b/arch/wasm/Makefile
+index a423dee..781229d 100644
+--- a/arch/wasm/Makefile
++++ b/arch/wasm/Makefile
+@@ -44,6 +44,7 @@ LDFLAGS_vmlinux += --export=wasm_host_irqs --export=linux_banner
+ LDFLAGS_vmlinux += --export=_end --export=kw_prof
+ LDFLAGS_vmlinux += --export-if-defined=kw_secondary_entry
+ LDFLAGS_vmlinux += --export-if-defined=kw_secondary_resume
++LDFLAGS_vmlinux += --export-if-defined=kw_prog_borrow
+ LDFLAGS_vmlinux += --export-if-defined=__wasm_init_memory_flag
+ LDFLAGS_vmlinux += --export-if-defined=kw_abi_version
+ LDFLAGS_vmlinux += --export-if-defined=kw_debug_stats
+diff --git a/arch/wasm/kernel/entry.S b/arch/wasm/kernel/entry.S
+index 2eb1d34..7c6303c 100644
+--- a/arch/wasm/kernel/entry.S
++++ b/arch/wasm/kernel/entry.S
+@@ -22,6 +22,11 @@ kw_irq_flags:
+ .globl kw_irq_word
+ .globaltype kw_irq_word, iLONG
+ kw_irq_word:
++
++/* In the thread of a program that is a CPU for a while: its channel (kwprog.c), else 0. */
++.globl kw_borrow
++.globaltype kw_borrow, iLONG
++kw_borrow:
+ #endif
+ 
+ .section .text,"",@
+@@ -120,6 +125,41 @@ kw_secondary_entry:
+ 	unreachable
+ 	end_function
+ 
++/*
++ * u32 kw_prog_borrow(chan): the thread of a program is the CPU that
++ * kw_prog_lend() (kwprog.c) left to it, for the one call that is posted.
++ */
++.functype kw_prog_borrowed(iLONG) -> (i32)
++.globl kw_prog_borrow
++kw_prog_borrow:
++	.functype kw_prog_borrow(iLONG) -> (i32)
++
++	local.get 0
++	global.set kw_borrow
++	/* struct kw_prog_chan: @lend_task, _sp, _word and _regs */
++	local.get 0
++	iLONG.load 80
++	global.set current
++	local.get 0
++	iLONG.load 88
++	global.set __stack_pointer
++	local.get 0
++	iLONG.load 96
++	global.set kw_irq_word
++	i32.const 0
++	global.set kw_irq_flags
++	local.get 0
++	iLONG.load 104
++	call kw_prog_borrowed
++	end_function
++
++.globl kw_borrow_chan
++kw_borrow_chan:
++	.functype kw_borrow_chan() -> (iLONG)
++
++	global.get kw_borrow
++	end_function
++
+ #ifdef CONFIG_KW_PARK
+ /*
+  * kw_secondary_resume(idle): as kw_secondary_entry, for a CPU of a
+diff --git a/arch/wasm/kernel/kwprog.c b/arch/wasm/kernel/kwprog.c
+index 1b76db7..3856b4f 100644
+--- a/arch/wasm/kernel/kwprog.c
++++ b/arch/wasm/kernel/kwprog.c
+@@ -269,7 +269,10 @@ struct kw_prog_chan {
+ 	u32 pad0[15];
+ 	u32 rep;		/* and those answered; the worker sleeps on it */
+ 	u32 word;		/* address of the interrupt word to raise, 0: the task is awake */
+-	u32 pad1[16];
++	/* The CPU, for the program's thread: kw_prog_lend(), kw_prog_borrow() (entry.S). */
++	u32 lend, pad2;
++	u64 lend_task, lend_sp, lend_word, lend_regs;
++	u32 pad1[6];
+ 	s32 state;		/* 0, KW_PROG_LINKED, _EXITED, _DEAD or an error */
+ 	u32 pages;		/* the host's */
+ 	u32 ranges[8];		/* for UP's host; how long the message at the window is */
+@@ -277,6 +280,8 @@ struct kw_prog_chan {
+ };
+ static_assert(offsetof(struct kw_prog_chan, rep) == 64);
+ static_assert(offsetof(struct kw_prog_chan, word) == 68);
++static_assert(offsetof(struct kw_prog_chan, lend) == 72);
++static_assert(offsetof(struct kw_prog_chan, lend_task) == 80);
+ static_assert(offsetof(struct kw_prog_chan, state) == 136);
+ static_assert(offsetof(struct kw_prog_chan, calls) == 176);
+ #define KW_PROG_LINKED		1
+@@ -328,6 +333,7 @@ struct kw_prog {
+ 	u32 spin;
+ 	u32 spin_skip;
+ 	u32 spin_penalty;
++	u32 sleep_skip, sleep_penalty;	/* the same for kw_prog_before_sleep() */
+ 	bool upcalls;		/* KWPROG_RUN_UPCALLS */
+ 	bool up;		/* the carrier does the program's call */
+ 	bool thread;		/* KWPROG_RUN_THREAD */
+@@ -848,6 +854,202 @@ static bool kw_prog_spin(struct kw_prog *p)
+ 	return true;
+ }
+ 
++#ifdef CONFIG_SMP
++/* kwprog.lend=1: programs do their system calls themselves, as below. */
++static bool kw_prog_lend_on;
++module_param_named(lend, kw_prog_lend_on, bool, 0644);
++
++/*
++ * The program's thread is this CPU while it does a system call: the
++ * task's own thread, the owner, sleeps in kw_prog_lend() meanwhile, and does
++ * what only it can. @lend is whose turn it is:
++ *
++ *   OWN     the owner's, as ever
++ *   LENT    the program computes; it may take the CPU (IN), or the owner (OWN)
++ *   IN      the program's thread is the CPU
++ *   HAND    it gives the CPU and its call back
++ *   SWITCH  its call waits: the owner is to switch to @lend_task's successor
++ *   AWAY    the owner did, and the program's thread sleeps until it is IN again
++ *   RPC     an import that only the owner's host serves
++ *
++ * The way is unkernel's own idea (pull requests 446 to 470 by pi0x); that a task
++ * which waits has another thread switch for it is as in tombl/linux.
++ * Not on CPU 0, whose thread also serves the host.
++ */
++#define KW_LEND_OWN	0
++#define KW_LEND_LENT	1
++#define KW_LEND_IN	2
++#define KW_LEND_HAND	3
++#define KW_LEND_SWITCH	4
++#define KW_LEND_AWAY	5
++#define KW_LEND_RPC	6
++
++struct task_struct *__switch_to(struct task_struct *prev, struct task_struct *next);
++bool kw_prog_switch(struct task_struct *prev, struct task_struct *next, struct task_struct **last);
++int kw_prog_borrowed(struct pt_regs *regs);
++/* In the program's thread: its channel, else NULL (entry.S). */
++struct kw_prog_chan *kw_borrow_chan(void);
++void do_syscall_exit(struct pt_regs *regs);
++bool do_syscall_lent(struct pt_regs *regs);
++void wasm_lend_rpc(unsigned long args) __unkernel_import(wasm_lend_rpc);
++
++static void kw_lend_set(struct kw_prog_chan *c, u32 to)
++{
++	smp_store_mb(c->lend, to);
++	__builtin_wasm_memory_atomic_notify((int *)(to == KW_LEND_IN ? &c->lend : (u32 *)c->lend_word), ~0U);
++}
++
++/* The owner's side. Interrupts are disabled. True: look at the program again. */
++static bool kw_prog_lend(struct pt_regs *regs, struct kw_prog *p)
++{
++	struct kw_prog_chan *c = p->chan;
++	u32 *word = kw_irq_word_of(raw_smp_processor_id());
++
++	if (!READ_ONCE(kw_prog_lend_on) || !p->alone || !raw_smp_processor_id() || !single_task_running())
++		return false;
++	c->lend_task = (unsigned long)current;
++	/* Below this frame, and what is called from it. */
++	c->lend_sp = ((unsigned long)__builtin_frame_address(0) - 2048) & ~15UL;
++	c->lend_word = (unsigned long)word;
++	c->lend_regs = (unsigned long)regs;
++	/* A call that the program's thread posts for the owner raises it. */
++	smp_store_mb(c->word, (u32)(unsigned long)word);
++	smp_store_release(&c->lend, KW_LEND_LENT);
++	for (;;) {
++		u32 lend = smp_load_acquire(&c->lend), seen = READ_ONCE(*word);
++		long long timeout;
++
++		if (lend == KW_LEND_SWITCH) {
++			struct task_struct *next = (void *)(unsigned long)c->lend_task;
++
++			WRITE_ONCE(c->lend, KW_LEND_AWAY);
++			c->lend_task = (unsigned long)__switch_to(current, next);
++			kw_lend_set(c, KW_LEND_IN);
++			continue;
++		}
++		if (lend == KW_LEND_RPC) {
++			wasm_lend_rpc(c->lend_sp);
++			kw_lend_set(c, KW_LEND_IN);
++			continue;
++		}
++		if (lend == KW_LEND_HAND)
++			break;
++		timeout = wasm_timer_timeout();
++		if (lend == KW_LEND_LENT &&
++		    (!timeout || seen || (read_thread_flags() & EXIT_TO_USER_MODE_WORK) || kw_prog_ready(p) != KW_PROG_RUNS)) {
++			if (cmpxchg(&c->lend, KW_LEND_LENT, KW_LEND_OWN) == KW_LEND_LENT)
++				break;
++			continue;
++		}
++		if (timeout < 0 || timeout > NSEC_PER_MSEC)
++			timeout = NSEC_PER_MSEC;
++		if (timeout < 20 * NSEC_PER_USEC)
++			timeout = 20 * NSEC_PER_USEC;
++		if (smp_load_acquire(&c->lend) == lend)
++			__builtin_wasm_memory_atomic_wait32((int *)word, seen, timeout);
++	}
++	WRITE_ONCE(c->lend, KW_LEND_OWN);
++	WRITE_ONCE(c->word, 0);
++	/* A borrowed call left its own: kw_prog_changed() would miss the next one. */
++	p->state = KW_PROG_RUNS;
++	/* It is done but for the way out: signals, another task. */
++	if (p->phase == KW_PROG_BEGUN) {
++		do_syscall_exit(regs);
++		return true;
++	}
++	return kw_prog_ready(p) != KW_PROG_RUNS;
++}
++
++/* __switch_to() in the program's thread: the owner does it. True: and @prev has the CPU again. */
++bool kw_prog_switch(struct task_struct *prev, struct task_struct *next, struct task_struct **last)
++{
++	struct kw_prog_chan *c = kw_borrow_chan();
++	u32 lend;
++
++	if (likely(!c))
++		return false;
++	c->lend_task = (unsigned long)next;
++	kw_lend_set(c, KW_LEND_SWITCH);
++	while ((lend = smp_load_acquire(&c->lend)) != KW_LEND_IN)
++		__builtin_wasm_memory_atomic_wait32((int *)&c->lend, lend, -1);
++	*last = (void *)(unsigned long)c->lend_task;
++	c->lend_task = (unsigned long)prev;
++	return true;
++}
++
++/*
++ * schedule(), the task is about to sleep. In the program's thread that costs
++ * two wakeups of the host's threads, so look for a while whether it is woken
++ * first: still on its CPU, that only sets its state. Less and less often while
++ * that is in vain, as in kw_prog_spin().
++ */
++void kw_prog_before_sleep(void);
++void kw_prog_before_sleep(void)
++{
++	struct kw_prog *p;
++	u32 turns = 0;
++	u64 end;
++
++	if (likely(!kw_borrow_chan()) || irqs_disabled())
++		return;
++	p = current->thread.prog;
++	if (!p->spin || !single_task_running())
++		return;
++	if (p->sleep_skip) {
++		p->sleep_skip--;
++		return;
++	}
++	end = wasm_cpu_clock_get_monotonic() + p->spin;
++	while (!task_is_running(current)) {
++		if (need_resched() || signal_pending(current))
++			return;
++		cpu_relax();
++		if (++turns % 16 || wasm_cpu_clock_get_monotonic() < end)
++			continue;
++		p->sleep_skip = p->sleep_penalty;
++		p->sleep_penalty = clamp(2 * p->sleep_penalty, KW_PROG_SPIN_PENALTY_MIN, KW_PROG_SPIN_PENALTY_MAX);
++		return;
++	}
++	p->sleep_penalty = max(p->sleep_penalty / 2, KW_PROG_SPIN_PENALTY_MIN);
++}
++
++/* What makes, replaces or ends the task, or moves it. */
++static bool kw_prog_borrows(long nr)
++{
++	switch (nr) {
++	case KWPROG_UPCALL:
++	case __NR_exit:
++	case __NR_exit_group:
++	case __NR_execve:
++	case __NR_execveat:
++	case __NR_sched_setaffinity:
++	case __NR_reboot:
++		return false;
++	}
++	return true;
++}
++
++/* The calls that are posted, in the program's thread (kw_prog_borrow(), entry.S). 1: the owner goes on with them. */
++int kw_prog_borrowed(struct pt_regs *regs)
++{
++	struct kw_prog *p = current->thread.prog;
++	struct kw_prog_chan *c = p->chan;
++
++	do {
++		if (p->phase != KW_PROG_IDLE || kw_prog_ready(p) != KW_PROG_CALLS || p->lost ||
++		    !kw_prog_borrows(c->calls.call[p->step].nr))
++			goto hand;
++		kw_prog_serve(regs);
++		if (p->phase != KW_PROG_IDLE)
++			goto hand;
++	} while (READ_ONCE(c->req) != READ_ONCE(c->rep));
++	return 0;
++hand:
++	kw_lend_set(c, KW_LEND_HAND);
++	return 1;
++}
++#endif
++
+ /* Back to the arm64 code that entered program @p, as if the ioctl returned @err. */
+ static void kw_prog_leave_serving(struct pt_regs *regs, struct kw_prog *p, int err)
+ {
+@@ -1618,6 +1820,10 @@ void kw_prog_serve(struct pt_regs *regs)
+ 	}
+ 	if (p->phase == KW_PROG_IDLE) {
+ 		if (p->state == KW_PROG_RUNS || (p->alone && p->state == KW_PROG_STARTING)) {
++#ifdef CONFIG_SMP
++			if (p->state == KW_PROG_RUNS && kw_prog_lend(regs, p))
++				return;
++#endif
+ 			if (p->state == KW_PROG_RUNS && kw_prog_spin(p))
+ 				return;
+ 			/* Without what the scheduler counts itself, on the way to sleep and back. */
+@@ -1704,6 +1910,16 @@ void kw_prog_serve(struct pt_regs *regs)
+ 	WRITE_ONCE(p->phase, KW_PROG_BEGUN);
+ 	if (p->interrupted)
+ 		set_thread_flag(TIF_SIGPENDING);
++#ifdef CONFIG_SMP
++	if (kw_borrow_chan()) {
++		/* False: the way out is the owner's, and with it the answer. */
++		if (do_syscall_lent(regs)) {
++			regs->cause = PT_CAUSE_NONE;
++			kw_prog_done(regs, p);
++		}
++		return;
++	}
++#endif
+ 	do_syscall(regs);
+ 	regs->cause = PT_CAUSE_NONE;
+ 	/* execve() */
+diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
+index cd891c9..942cc2b 100644
+--- a/arch/wasm/kernel/process.c
++++ b/arch/wasm/kernel/process.c
+@@ -172,10 +172,21 @@ static int __init kw_move_proc_init(void)
+ fs_initcall(kw_move_proc_init);
+ #endif
+ 
++#ifdef CONFIG_SMP
++bool kw_prog_switch(struct task_struct *prev, struct task_struct *next, struct task_struct **last);
++#endif
++
+ struct task_struct *__sched
+ __switch_to(struct task_struct *prev, struct task_struct *next)
+ {
+ 	int is_new = 0;
++#ifdef CONFIG_SMP
++	struct task_struct *last;
++
++	/* kwprog.c: in the thread of a program that is this CPU, which has no other task's stack. */
++	if (kw_prog_switch(prev, next, &last))
++		return last;
++#endif
+ 
+ #ifdef CONFIG_WASM_X86
+ 	/* Nothing switches tasks from inside kw_x64_run() (x86_cpu.c). */
+diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
+index a1ddca1..7edd547 100644
+--- a/arch/wasm/kernel/traps.c
++++ b/arch/wasm/kernel/traps.c
+@@ -159,7 +159,7 @@ asmlinkage long __wasm_sys_ni_syscall(const struct pt_regs *__unused)
+ 	return sys_ni_syscall();
+ }
+ 
+-void do_syscall(struct pt_regs *regs)
++static __always_inline void do_syscall_enter(struct pt_regs *regs)
+ {
+ 	/* The low 32 bits, as arm64's el0_svc_common() takes an int. */
+ 	long nr = (int)regs->user.x[8];
+@@ -187,9 +187,34 @@ void do_syscall(struct pt_regs *regs)
+ 			regs->user.x[0] = -ENOSYS;
+ 		}
+ 	}
++}
++
++void do_syscall(struct pt_regs *regs)
++{
++	do_syscall_enter(regs);
++	syscall_exit_to_user_mode(regs);
++}
++
++#ifdef CONFIG_SMP
++/* kwprog.c: do_syscall() in a program's thread. False: do_syscall_exit() is to follow in the CPU's own. */
++bool do_syscall_lent(struct pt_regs *regs);
++bool do_syscall_lent(struct pt_regs *regs)
++{
++	do_syscall_enter(regs);
++	local_irq_disable();
++	/* What comes from now on, the owner sees. */
++	return !(read_thread_flags() & EXIT_TO_USER_MODE_WORK) &&
++	       !(READ_ONCE(current_thread_info()->syscall_work) & SYSCALL_WORK_EXIT);
++}
+ 
++void do_syscall_exit(struct pt_regs *regs);
++void do_syscall_exit(struct pt_regs *regs)
++{
++	local_irq_enable();
+ 	syscall_exit_to_user_mode(regs);
++	regs->cause = PT_CAUSE_NONE;
+ }
++#endif
+ 
+ static void do_user_trap(struct pt_regs *regs, int signo, int code,
+ 			 unsigned long addr)
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index 20ee9ec..2d461e7 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -7766,6 +7766,10 @@ static __always_inline void __schedule_loop(int sched_mode)
+ 	} while (need_resched());
+ }
+ 
++#if defined(CONFIG_WASM) && defined(CONFIG_SMP)
++void kw_prog_before_sleep(void);	/* arch/wasm/kernel/kwprog.c */
++#endif
++
+ asmlinkage __visible void __sched schedule(void)
+ {
+ 	struct task_struct *tsk = current;
+@@ -7774,6 +7778,10 @@ asmlinkage __visible void __sched schedule(void)
+ 	lockdep_assert(!tsk->sched_rt_mutex);
+ #endif
+ 
++#if defined(CONFIG_WASM) && defined(CONFIG_SMP)
++	if (!task_is_running(tsk))
++		kw_prog_before_sleep();
++#endif
+ 	if (!task_is_running(tsk))
+ 		sched_submit_work(tsk);
+ 	__schedule_loop(SM_NONE);

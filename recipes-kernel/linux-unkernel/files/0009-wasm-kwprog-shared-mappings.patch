@@ -1,0 +1,420 @@
+wasm: kwprog: shared mappings
+
+A program in WebAssembly has a memory of its own, so mmap() with MAP_SHARED had nothing
+to show it. Such a program can have the kernel's memory as a second one now (0010), and
+reaches the pages there itself. The kernel finds them once, tells the program where they
+are, and keeps a reference to each until the mapping ends; a child of fork() gets its own.
+It works for shared memory, for files, and for what a device maps if that is memory.
+
+Such a program can read and write all of the guest's memory: it is no longer separated
+from the kernel and from other programs. Only for systems that trust their programs.
+
+Upstream-Status: Pending
+---
+diff --git a/arch/wasm/kernel/kwprog.c b/arch/wasm/kernel/kwprog.c
+index 3856b4f..ab135ae 100644
+--- a/arch/wasm/kernel/kwprog.c
++++ b/arch/wasm/kernel/kwprog.c
+@@ -99,6 +99,7 @@
+ #include <linux/mempool.h>
+ #include <linux/miscdevice.h>
+ #include <linux/moduleparam.h>
++#include <linux/pagemap.h>
+ #include <linux/mm.h>
+ #include <linux/mman.h>
+ #include <linux/mutex.h>
+@@ -341,6 +342,9 @@ struct kw_prog {
+ 	bool root_closed;	/* @alone: the program gave WASI's "/" back, which was never there */
+ 	int spawn_err;		/* @alone: why the child of kw_prog_spawn() did not start */
+ 	struct kw_prog *of;	/* @alone: a thread's program, with a reference */
++	struct list_head maps;	/* @alone: its shared mappings (struct kw_prog_shared), under @maps_lock */
++	struct mutex maps_lock;
++	u32 map_id;		/* the last one's */
+ 	atomic64_t signals;	/* @alone: those that came, and the program has not taken; its threads look here */
+ 	bool ticked;		/* @alone: this thread's timer (KW_PROG_SIGTIMER) */
+ 	/* @alone: where the answer to the request is made, its length (0: not a request), and where it goes, in the window. */
+@@ -458,11 +462,68 @@ static void kw_prog_reserve_free(void *window, void *unused)
+ 
+ static void kw_prog_put(struct kw_prog *p);
+ 
++#ifdef CONFIG_SMP
++/*
++ * A shared mapping of a program's, which has the kernel's memory as a second
++ * one and reaches the pages there itself (Binaryen's map-memory). They are held
++ * here by references. The process has no such mapping.
++ */
++struct kw_prog_shared {
++	struct list_head list;
++	struct file *file;	/* NULL: of anonymous memory */
++	u64 at;			/* where in the file, in pages */
++	u32 id;
++	u32 n;
++	bool write;
++	struct page *pages[];
++};
++
++static void kw_prog_shared_dirty(struct kw_prog_shared *m)
++{
++	for (u32 i = 0; m->write && i < m->n; i++) {
++		set_page_dirty_lock(m->pages[i]);
++		cond_resched();
++	}
++}
++
++static void kw_prog_shared_free(struct kw_prog_shared *m)
++{
++	kw_prog_shared_dirty(m);
++	for (u32 i = 0; i < m->n; i++)
++		put_page(m->pages[i]);
++	if (m->file)
++		fput(m->file);
++	kvfree(m);
++}
++
++static void kw_prog_free_shared(struct work_struct *work)
++{
++	struct kw_prog *p = container_of(to_delayed_work(work), struct kw_prog, end);
++	struct kw_prog_shared *m, *next;
++
++	list_for_each_entry_safe(m, next, &p->maps, list)
++		kw_prog_shared_free(m);
++	kfree(p);
++}
++#endif
++
+ static void kw_prog_free(struct work_struct *work)
+ {
+ 	struct kw_prog *p = container_of(work, struct kw_prog, free);
+ 
+ 	wasm_prog_free(p->id);
++#ifdef CONFIG_SMP
++	/*
++	 * shortcut: a killed program that computes goes on until its host has ended
++	 * the worker, which a browser does not tell. A second is long for that; ask
++	 * the host if it ever is not.
++	 */
++	if (!list_empty(&p->maps)) {
++		INIT_DELAYED_WORK(&p->end, kw_prog_free_shared);
++		schedule_delayed_work(&p->end, HZ);
++		return;
++	}
++#endif
+ 	if (p->of)
+ 		kw_prog_put(p->of);
+ 	kfree(p);
+@@ -1150,6 +1211,11 @@ static void kw_prog_done(struct pt_regs *regs, struct kw_prog *p)
+ #define KW_PROG_R_SIGTAKE	48
+ #define KW_PROG_R_HAS_SYSCALL	50
+ #define KW_PROG_R_THREAD	51
++#define KW_PROG_R_MAP		52	/* u32 fd, prot, flags, pages, u64 page of the file -> u32 id */
++#define KW_PROG_R_PAGES		53	/* u32 id, first -> u32 n, n * u32: where these pages are in the kernel's memory */
++#define KW_PROG_R_UNMAP		54	/* u32 id */
++#define KW_PROG_R_SYNC		55	/* u32 id, whether to wait */
++#define KW_PROG_R_RESIZE	56	/* u32 id, pages -> u32 id: a new one, of the same file */
+ 
+ /* A thread's own, of the C library's: its timer, and one that only ends a call that waits. */
+ #define KW_PROG_SIGTIMER	32
+@@ -1305,6 +1371,211 @@ static noinline long kw_prog_sys(long nr, u64 a, u64 b, u64 c, u64 d, u64 e)
+ 	return ((syscall_t)sys_call_table[nr])(&regs);
+ }
+ 
++static struct kw_prog *kw_prog_first(struct kw_prog *p)
++{
++	return p->of ?: p;
++}
++
++/* The pages at @addr in the process, with a reference each. */
++static int kw_prog_shared_pages(struct kw_prog_shared *m, unsigned long addr, u32 want)
++{
++	struct mm_struct *mm = current->mm;
++
++	while (m->n < want) {
++		unsigned long at = addr + (unsigned long)m->n * PAGE_SIZE;
++		struct follow_pfnmap_args f = { .address = at };
++		struct page *page;
++		long got = get_user_pages_unlocked(at, min(want - m->n, 512U), m->pages + m->n, m->write ? FOLL_WRITE : 0);
++
++		if (got > 0) {
++			m->n += got;
++			cond_resched();
++			continue;
++		}
++		if (got != -EFAULT)
++			return got ?: -EFAULT;
++		/* A device's, such as a buffer for graphics: no page of the process, but one of the memory. */
++		mmap_read_lock(mm);
++		got = fixup_user_fault(mm, at, m->write ? FAULT_FLAG_WRITE : 0, NULL);
++		f.vma = got ? NULL : vma_lookup(mm, at);
++		if (f.vma && (f.vma->vm_flags & (VM_IO | VM_PFNMAP)))
++			got = follow_pfnmap_start(&f);
++		else
++			got = got ?: -EFAULT;
++		if (!got) {
++			page = pfn_valid(f.pfn) ? pfn_to_page(f.pfn) : NULL;
++			if (page && get_page_unless_zero(page))
++				m->pages[m->n++] = page;
++			else
++				got = -ENODEV;
++			follow_pfnmap_end(&f);
++		}
++		mmap_read_unlock(mm);
++		if (got)
++			return got;
++	}
++	return 0;
++}
++
++/* @file: for anonymous memory NULL. It is not kept if this fails. */
++static long kw_prog_shared_new(struct kw_prog *p, struct file *file, u32 prot, u32 flags, u32 n, u64 page)
++{
++	struct kw_prog_shared *m;
++	unsigned long addr;
++	long err;
++
++	/* What the program has addresses for. */
++	if (!n || n > SZ_2G / PAGE_SIZE || page > (U64_MAX >> PAGE_SHIFT) - n)
++		return -EINVAL;
++	m = kvzalloc_flex(*m, pages, n, GFP_KERNEL_ACCOUNT);
++	if (!m)
++		return -ENOMEM;
++	m->write = prot & PROT_WRITE;
++	addr = vm_mmap(file, 0, (unsigned long)n * PAGE_SIZE, prot & (PROT_READ | PROT_WRITE),
++		       flags & (MAP_TYPE | MAP_ANONYMOUS | MAP_NORESERVE), page << PAGE_SHIFT);
++	if (IS_ERR_VALUE(addr)) {
++		kvfree(m);
++		return addr;
++	}
++	err = kw_prog_shared_pages(m, addr, n);
++	vm_munmap(addr, (unsigned long)n * PAGE_SIZE);
++	if (err) {
++		m->write = false;
++		kw_prog_shared_free(m);
++		return err;
++	}
++	m->file = file ? get_file(file) : NULL;
++	m->at = page;
++	p = kw_prog_first(p);
++	mutex_lock(&p->maps_lock);
++	m->id = ++p->map_id;
++	list_add_tail(&m->list, &p->maps);
++	mutex_unlock(&p->maps_lock);
++	return m->id;
++}
++
++static struct kw_prog_shared *kw_prog_shared_find(struct kw_prog *p, u32 id)
++{
++	struct kw_prog_shared *m;
++
++	list_for_each_entry(m, &p->maps, list)
++		if (m->id == id)
++			return m;
++	return NULL;
++}
++
++static long kw_prog_shared_open(struct kw_prog *p, u32 fd, u32 prot, u32 flags, u32 n, u64 page)
++{
++	struct file *file = flags & MAP_ANONYMOUS ? NULL : fget(fd);
++	long err = -EBADF;
++
++	if (file || (flags & MAP_ANONYMOUS))
++		err = kw_prog_shared_new(p, file, prot, flags, n, page);
++	if (file)
++		fput(file);
++	return err;
++}
++
++/* mremap(): another mapping of the same file, @n pages long. The old one stays, until the program has gone over. */
++static long kw_prog_shared_resize(struct kw_prog *p, u32 id, u32 n)
++{
++	struct kw_prog *first = kw_prog_first(p);
++	struct kw_prog_shared *m;
++	struct file *file = NULL;
++	bool write = false;
++	long err;
++	u64 at = 0;
++
++	mutex_lock(&first->maps_lock);
++	m = kw_prog_shared_find(first, id);
++	if (m && m->file) {
++		file = get_file(m->file);
++		write = m->write;
++		at = m->at;
++	}
++	mutex_unlock(&first->maps_lock);
++	if (!file)
++		return -EINVAL;
++	err = kw_prog_shared_new(p, file, write ? PROT_READ | PROT_WRITE : PROT_READ, MAP_SHARED, n, at);
++	fput(file);
++	return err;
++}
++
++/* PAGES: how many follow at @to, which has room for @room. */
++static long kw_prog_shared_where(struct kw_prog *p, u32 id, u32 first, __le32 *to, u32 room)
++{
++	struct kw_prog_shared *m;
++	long n = -EINVAL;
++
++	p = kw_prog_first(p);
++	mutex_lock(&p->maps_lock);
++	m = kw_prog_shared_find(p, id);
++	if (m && first < m->n) {
++		n = min(m->n - first, room);
++		for (u32 i = 0; i < n; i++)
++			put_unaligned_le32((u32)(unsigned long)page_address(m->pages[first + i]), to + i);
++	}
++	mutex_unlock(&p->maps_lock);
++	return n;
++}
++
++static long kw_prog_shared_sync(struct kw_prog *p, u32 id, bool wait, bool end)
++{
++	struct kw_prog_shared *m;
++	struct file *file = NULL;
++	long err = -EINVAL;
++
++	p = kw_prog_first(p);
++	mutex_lock(&p->maps_lock);
++	m = kw_prog_shared_find(p, id);
++	if (m) {
++		err = 0;
++		if (end) {
++			list_del(&m->list);
++		} else {
++			kw_prog_shared_dirty(m);
++			if (wait && m->write && m->file)
++				file = get_file(m->file);
++		}
++	}
++	mutex_unlock(&p->maps_lock);
++	if (m && end)
++		kw_prog_shared_free(m);
++	if (file) {
++		err = vfs_fsync(file, 0);
++		fput(file);
++	}
++	return err;
++}
++
++/* fork(): the child's program, which is @to, has what @from has. In a list first, as there is no program yet. */
++static int kw_prog_shared_copy(struct kw_prog *from, struct list_head *to)
++{
++	struct kw_prog_shared *m, *c;
++	int err = 0;
++
++	mutex_lock(&from->maps_lock);
++	list_for_each_entry(m, &from->maps, list) {
++		c = kvzalloc_flex(*c, pages, m->n, GFP_KERNEL_ACCOUNT);
++		if (!c) {
++			err = -ENOMEM;
++			break;
++		}
++		c->id = m->id;
++		c->write = m->write;
++		c->at = m->at;
++		c->file = m->file ? get_file(m->file) : NULL;
++		c->n = m->n;
++		for (u32 i = 0; i < m->n; i++) {
++			c->pages[i] = m->pages[i];
++			get_page(c->pages[i]);
++		}
++		list_add_tail(&c->list, to);
++	}
++	mutex_unlock(&from->maps_lock);
++	return err;
++}
++
+ /*
+  * fork() of the C library: the program again, whose environment is only the
+  * pipe from which it gets this one's memory (musl's src/setjmp/wasm32). It
+@@ -1431,8 +1702,27 @@ static int kw_prog_become(struct kw_prog *p)
+ 	/* Last: until then a signal would find the parent's. */
+ 	memcpy(&set, &mask, sizeof(set));
+ 	set_current_blocked(&set);
+-	return kw_prog_forks(envp) ? kw_prog_exec_self(&r, argv, envp) :
+-				     kw_prog_sys(__NR_execve, path, argv, envp, 0, 0);
++	if (kw_prog_forks(envp)) {
++		struct kw_prog *from = kw_prog_first(p), *to;
++		struct kw_prog_shared *m, *next;
++		LIST_HEAD(maps);
++
++		err = kw_prog_shared_copy(from, &maps);
++		if (!err)
++			err = kw_prog_exec_self(&r, argv, envp);
++		to = current->thread.prog;
++		if (!err && to) {
++			mutex_lock(&to->maps_lock);
++			list_splice(&maps, &to->maps);
++			to->map_id = max(to->map_id, from->map_id);
++			mutex_unlock(&to->maps_lock);
++		} else {
++			list_for_each_entry_safe(m, next, &maps, list)
++				kw_prog_shared_free(m);
++		}
++		return err;
++	}
++	return kw_prog_sys(__NR_execve, path, argv, envp, 0, 0);
+ }
+ static_assert(sizeof(sigset_t) == sizeof(u64));
+ 
+@@ -1479,11 +1769,6 @@ static long kw_prog_spawn(struct kw_prog *p)
+ 	return p->spawn_err;
+ }
+ 
+-static struct kw_prog *kw_prog_first(struct kw_prog *p)
+-{
+-	return p->of ?: p;
+-}
+-
+ /* What a signal does: 0 its default, 1 nothing, 2 it is noted for the program (kw_prog_signal()). */
+ static long kw_prog_sigaction(struct kw_prog *p, u32 sig, u32 how)
+ {
+@@ -1677,6 +1962,40 @@ static bool kw_prog_upcall(struct kw_prog *p, long *nr, s64 *args)
+ 			args[0] = 4;
+ 		}
+ 		return false;
++	case KW_PROG_R_MAP:
++	case KW_PROG_R_RESIZE:
++		for (u32 i = 0; i < (op == KW_PROG_R_MAP ? 4 : 2); i++)
++			kind[i] = kw_prog_u32(&r);
++		mask = op == KW_PROG_R_MAP ? kw_prog_u64(&r) : 0;
++		args[0] = r.err ?: op == KW_PROG_R_RESIZE ? kw_prog_shared_resize(p, kind[0], kind[1]) :
++			  kw_prog_shared_open(p, kind[0], kind[1], kind[2], kind[3], mask);
++		if (args[0] > 0) {
++			put_unaligned(0, (u32 *)answer);
++			put_unaligned((u32)args[0], (u32 *)(answer + 4));
++			args[0] = 8;
++		}
++		return false;
++	case KW_PROG_R_PAGES:
++		n = kw_prog_u32(&r);
++		kind[0] = kw_prog_u32(&r);
++		args[0] = r.err ?: kw_prog_shared_where(p, n, kind[0], (__le32 *)(answer + 8),
++							((PAGE_SIZE << p->order) - p->body_to - 8) / 4);
++		if (args[0] > 0) {
++			put_unaligned(0, (u32 *)answer);
++			put_unaligned((u32)args[0], (u32 *)(answer + 4));
++			args[0] = 8 + 4 * args[0];
++		}
++		return false;
++	case KW_PROG_R_UNMAP:
++	case KW_PROG_R_SYNC:
++		n = kw_prog_u32(&r);
++		kind[0] = op == KW_PROG_R_SYNC ? kw_prog_u32(&r) : 0;
++		args[0] = r.err ?: kw_prog_shared_sync(p, n, kind[0], op == KW_PROG_R_UNMAP);
++		if (!args[0]) {
++			put_unaligned(0, (u32 *)answer);
++			args[0] = 4;
++		}
++		return false;
+ 	case KW_PROG_R_SYSCALL:
+ 		break;
+ 	default:
+@@ -2168,6 +2487,8 @@ static struct kw_prog *kw_prog_new(struct file *f, u32 window_len)
+ 	kref_init(&p->ref);
+ 	INIT_LIST_HEAD(&p->loading);
+ 	INIT_LIST_HEAD(&p->serving);
++	INIT_LIST_HEAD(&p->maps);
++	mutex_init(&p->maps_lock);
+ 	init_waitqueue_head(&p->wait);
+ 	do
+ 		p->id = atomic_inc_return(&last_id) & INT_MAX;

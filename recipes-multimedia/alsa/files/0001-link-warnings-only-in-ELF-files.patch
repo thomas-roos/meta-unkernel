@@ -1,0 +1,21 @@
+include/local.h: the linker's warnings only for ELF
+
+The section that has the linker warn of a deprecated function is a matter of ELF. The
+assembler for WebAssembly refuses it.
+
+Upstream-Status: Pending
+---
+--- a/include/local.h
++++ b/include/local.h
+@@ -280,9 +280,11 @@
+ 
+ /*
+  */
++#ifdef __ELF__
+ #define HAVE_GNU_LD
+ #define HAVE_ELF
+ #define HAVE_ASM_PREVIOUS_DIRECTIVE
++#endif
+ 
+ /* Stolen from libc-symbols.h in GNU glibc */
+ 

@@ -1,0 +1,29 @@
+wasm32: preadv(), pwritev(), SEEK_DATA and SEEK_HOLE
+
+They failed with ENOSYS and EINVAL. mkfs.erofs writes its superblock with pwritev().
+Tested by call-test in musl-wasm-tests.
+
+Upstream-Status: Inappropriate [part of the wasm32 port]
+---
+--- a/src/internal/wasm32/syscall.c
++++ b/src/internal/wasm32/syscall.c
+@@ -951,7 +951,18 @@
+ 	case SYS_writev: return io(SYS_write, a, P(b), c, 0);
+ 	case SYS_pread64:
+ 	case SYS_pwrite64: return io(nr, a, &(struct wasi_iovec){ P(b), c }, 1, d);
+-	case SYS__llseek: return -__wasm_errno(__wasi_fd_seek(a, b << 32 | (uint32_t)c, e, P(d)));
++	/* musl passes the offset in two halves. */
++	case SYS_preadv: return io(SYS_pread64, a, P(b), c, e << 32 | (uint32_t)d);
++	case SYS_pwritev: return io(SYS_pwrite64, a, P(b), c, e << 32 | (uint32_t)d);
++	case SYS__llseek:
++		/* WASI does not have SEEK_DATA and SEEK_HOLE. The offset may not fit into r. */
++		if (e > SEEK_END) {
++			r = ul_call(nr, ul_imm(a), ul_imm(b << 32 | (uint32_t)c), ul_imm(e));
++			if (r < 0 && r > -4096) return r;
++			b = c = 0;
++			e = SEEK_CUR;
++		}
++		return -__wasm_errno(__wasi_fd_seek(a, b << 32 | (uint32_t)c, e, P(d)));
+ 
+ 	case SYS_close:
+ 		/* A program that closes all it does not know, as Python's subprocess. */
