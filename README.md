@@ -2,14 +2,14 @@
 
 A Yocto Project layer that builds root images for
 [unkernel](https://unkernel.dev). unkernel runs Linux compiled to WebAssembly,
-in a browser or in Node.js. Its user space is plain aarch64, run by a JIT.
+in a browser or in Node.js. Its user space is plain aarch64, run by a JIT, or
+with `MACHINE = "unkernel-wasm32"` WebAssembly as well, which the browser runs itself.
 
 With `MACHINE = "unkernel"`, any image works as it is, `core-image-minimal`
 included. The layer also builds unkernel's kernel itself (`linux-unkernel`)
 and a web page that boots the image in the browser.
 
-Try it: <https://thomas-roos.github.io/meta-unkernel/> (`unkernel-image-demo`
-with GZDoom, 65 MB): run `gzdoom`.
+Try it: <https://thomas-roos.github.io/meta-unkernel/>.
 
 ![The page booting unkernel-image-demo to a shell in 8 s, then GZDoom at 1280x720](docs/images/boot.gif)
 
@@ -36,26 +36,28 @@ bitbake core-image-minimal          # root disk, kernel and web page
 small game on the display (fbdev, evdev, ALSA): log in and run `glimmer`
 (the login says so when there is a display).
 
-The configuration `doom-demo` (`... bitbake-setup.conf.json doom-demo
-machine/unkernel`) also puts Doom in every image: GZDoom (GPL) from
-[meta-doom](https://github.com/thomas-roos/meta-doom) (with meta-oe), with
-Freedoom Phase 1 as its game data (BSD; no commercial WAD). It renders with
-GLES through Mesa's virgl driver on unkernel's virtio-gpu, whose renderer runs
-on the page's WebGL2, at the display's resolution (fragment `unkernel/gzdoom`:
-Mesa with virgl only, no LLVM; GZDoom's SDL2 through sdl2-compat on SDL3, on
-KMS, with a patch that makes SDL scan out in a format the display plane
-takes). Boot with the page's GL option and run `gzdoom`. The GitHub Pages
-image is `unkernel-image-demo` from this configuration (65 MB).
+The configuration `doom-demo` (`... bitbake-setup.conf.json doom-demo`) puts
+Doom into the WebAssembly image below: GZDoom (GPL) from
+[meta-doom](https://github.com/thomas-roos/meta-doom), with Freedoom Phase 1 as
+its game data (BSD; no commercial WAD). It renders with GLES through Mesa's
+virgl driver on unkernel's virtio-gpu, whose renderer runs on the page's WebGL2,
+at the display's resolution (fragment `unkernel/gzdoom-wasm`). Boot
+`core-image-minimal` with the page's GL option and run `gzdoom`. The image has
+32 MB. For an aarch64 image there is the fragment `unkernel/gzdoom`, which the
+GitHub Pages image had until now (65 MB).
+
+GZDoom's authors support 64-bit builds only and ask not to build others. The one
+in WebAssembly has 32-bit addresses: never report a fault of it to them, but here.
 
 The configuration `wasm` builds `core-image-minimal` with its whole user space
 in WebAssembly. See [User space in WebAssembly](#user-space-in-webassembly).
 
 The configuration `yocto-dev` is an example of what fits in: an image that
-builds `core-image-minimal` itself, in the browser, with VS Code in the page. No
-other configuration needs or contains any of it. See
+builds `core-image-minimal` itself, in the browser, with VS Code in the page, all
+in WebAssembly. No other configuration needs or contains any of it. See
 [A Yocto build in the browser](#a-yocto-build-in-the-browser).
 
-The configuration `tiny` (`... bitbake-setup.conf.json tiny machine/unkernel`)
+The configuration `tiny` (`... bitbake-setup.conf.json tiny`)
 is the other end: `bitbake unkernel-image-tiny` with `DISTRO =
 "unkernel-tiny"`. See [Tiny](#tiny).
 
@@ -132,7 +134,8 @@ slower: every read of the image is a round trip through the tunnel (about
 
 Before it boots, the page asks for:
 
-- **CPUs**: all host threads by default (up to 16, the kernel's `NR_CPUS`).
+- **CPUs**: all host threads by default (up to the kernel's `NR_CPUS`: 16, and 32
+  with `wasm-programs.config`).
   More than one needs a cross-origin isolated page: `coi-serviceworker`,
   deployed with it, provides that on any static server (the page reloads
   once); without it, one CPU.
@@ -235,10 +238,13 @@ wasi-hello        # Hello from WebAssembly, on ID=...
 The web page serves these programs; the CLI needs `--wasi`, without which they
 exit with 126. See [unkernel's docs](https://unkernel.dev/sdk/wasi).
 
+Why it is built the way it is, what was measured and what was dropped:
+[docs/webassembly-decisions.md](docs/webassembly-decisions.md).
+
 With `DISTRO = "unkernel-wasm"` (configuration `wasm`: `...
 bitbake-setup.conf.json wasm machine/unkernel-wasm32`) `core-image-minimal` has no
 aarch64 program at all: init, mdev, the shell and all commands are busybox as
-WebAssembly. Only unkernel's own base (kwbox, its initramfs) stays aarch64.
+WebAssembly, and so are unkernel's own base (kwbox) and its initramfs.
 
 ```sh
 bitbake core-image-minimal
@@ -262,9 +268,8 @@ How it works:
   `posix_spawn()` in scripts.
 - The kernel does a program's system calls itself: this is unkernel's draft
   "kwprog" (<https://github.com/pithings/unkernel/pull/470>, by Pooya Parsa),
-  extended to all of Linux's calls. It needs 2 CPUs or more. With one, or with
-  `?wasmcalls=0`, the arm64 helper `kwwasi` does them. aarch64 programs run
-  as before.
+  extended to all of Linux's calls. Short calls run in the program's own thread,
+  which gets a CPU of the kernel lent for that. It needs 2 CPUs or more.
 
 Limits:
 
@@ -278,44 +283,30 @@ Limits:
   cannot call `fork()` or `setjmp()`. A callback of `qsort()`'s or `bsearch()`'s
   can; those of other functions of the C library cannot.
 
-Speed, measured on one PC with nothing else running (2026-12-30, Ryzen 9 9900X,
-Node.js 24, 2 CPUs in the guest; median of 3 rounds, the systems in turn).
-**wasm** and **aarch64** are the images `core-image-minimal` of the machines
-`unkernel-wasm32` and `unkernel`. **Alpine** and **Debian 13** are the systems
-that unkernel itself offers, with its release 0.3.0-261211-8c60aa6. **Native** is
-a static BusyBox on the PC itself.
+Speed, measured with `scripts/bench.py` on one PC with nothing else running
+(2026-12-31, Ryzen 9 9900X, Node.js 24; median of 10 rounds, the systems in turn).
+**wasm** and **aarch64** are `core-image-minimal` with `unkernel-bench` for the
+machines `unkernel-wasm32` and `unkernel`, **native** is the same work built for
+the PC. All have the same sources and optimisation. In milliseconds:
 
-| | native | wasm | aarch64 | Alpine | Debian | wasm against aarch64 |
-|---|---|---|---|---|---|---|
-| `awk` loop, 3 M rounds | 0.72 s | 0.84 s | 8.25 s | 22.20 s | 0.95 s | 9.8 times as fast |
-| `sed`, 400,000 lines | 0.26 s | 0.34 s | 1.53 s | 5.10 s | 2.42 s | 4.5 times as fast |
-| `grep`, 400,000 lines | 0.10 s | 0.15 s | 0.60 s | 1.67 s | 0.01 s | 4.0 times as fast |
-| `sort -n`, 100,000 lines | 0.09 s | 0.39 s | 1.44 s | 5.05 s | 0.53 s | 3.7 times as fast |
-| `gzip`, 9 MB | 0.28 s | 0.37 s | 1.24 s | 1.93 s | 1.05 s | 3.4 times as fast |
-| `sha256sum`, 32 MB | 0.02 s | 0.12 s | 0.38 s | 0.34 s | 0.12 s | 3.2 times as fast |
-| shell loop, 200,000 rounds | 0.16 s | 0.83 s | 2.56 s | 3.94 s | 3.06 s | 3.1 times as fast |
-| command from a script | 0.05 ms | 0.57 ms | 0.76 ms | 0.43 ms | 0.47 ms | 1.3 times as fast |
-| `echo` into `cat` | 0.12 ms | 1.72 ms | 0.82 ms | 0.48 ms | 1.00 ms | 2.1 times as slow |
-| subshell (`fork`) | 0.07 ms | 0.80 ms | 0.17 ms | 0.17 ms | 0.15 ms | 4.7 times as slow |
-| `cat` into a pipe, 32 MB | 0.01 s | 0.10 s | 0.01 s | 0.01 s | 0.01 s | about 10 times as slow |
+| | native | wasm | aarch64 | wasm against native | wasm against aarch64 |
+|---|---|---|---|---|---|
+| Whole numbers, C | 83 | 84 | 238 | the same | 2.8 times as fast |
+| Floating point, C | 38 | 65 | 3081 | 1.7 times as long | 47 times as fast |
+| `gzip` | 142 | 167 | 764 | 1.2 times as long | 4.6 times as fast |
+| `sort` | 21 | 66 | 297 | 3.2 times as long | 4.5 times as fast |
+| `gawk` | 52 | 194 | 1608 | 3.7 times as long | 8.3 times as fast |
+| Python | 50 | 157 | 1586 | 3.1 times as long | 10 times as fast |
+| Start of programs | 81 | 119 | 233 | 1.5 times as long | 2.0 times as fast |
+| Pipe | 93 | 92 | 142 | the same | 1.5 times as fast |
+| Two processes in turns | 49 | 44 | 104 | the same | 2.4 times as fast |
+| Small system calls | 14 | 24 | 17 | 1.7 times as long | 1.4 times as slow |
+| Files | 18 | 37 | 24 | 2.1 times as long | 1.5 times as slow |
+| `fork()` | 36 | 156 | 25 | 4.3 times as long | 6.2 times as slow |
+| Threads | 8 | 115 | 11 | 15 times as long | 10 times as slow |
+| Boot until the first program | | 521 | 4057 | | 7.8 times as fast |
 
-Computing is three to ten times as fast as on aarch64, and `awk`, `sed`, `gzip`
-and `grep` need 1.2 to 1.5 times as long as natively. `fork()` and pipes are
-slower than on aarch64. All systems but Debian use BusyBox; Debian has mawk, dash
-and the GNU tools, so its column compares programs too. Native `sha256sum` uses
-the processor's own instructions for it. The clock counts in steps of 0.01 s.
-
-Python 3.15, the same version everywhere:
-
-| | native | wasm | aarch64 | wasm against aarch64 |
-|---|---|---|---|---|
-| Function calls (`fib(27)`) | 0.010 s | 0.041 s | 0.349 s | 8.5 times as fast |
-| Dictionary and strings | 0.046 s | 0.281 s | 2.063 s | 7.3 times as fast |
-| Regular expressions | 0.028 s | 0.083 s | 0.931 s | 11 times as fast |
-| JSON | 0.024 s | 0.093 s | 0.887 s | 9.5 times as fast |
-
-Boot to the shell in Chrome, 4 CPUs: wasm (BusyBox's init) 0.5 s and 0.6 s,
-aarch64 (systemd) 4.5 s and 4.8 s.
+The aarch64 system boots with systemd, the one in WebAssembly with BusyBox's init.
 
 ### WebAssembly as an architecture
 
@@ -346,8 +337,7 @@ Limits that the ptests of other packages show, besides those above:
   signal that ends it, as `SIGKILL`, works at once.
 - Very deep recursion ends a program without an error it could handle: the
   engine has a stack of its own, whose size the program does not see.
-- No `signalfd()`, no `rt_sigqueueinfo()`, no System V IPC, and `ulimit -n`
-  cannot be changed.
+- No `rt_sigqueueinfo()`, no System V IPC, and `ulimit -n` cannot be changed.
 
 ### Doom
 
@@ -356,8 +346,8 @@ adds Doom to that image: `doom` starts LZDoom with Freedoom, both the engine and
 SDL2 compiled to WebAssembly. With the CLI add `--display=640x400`; the page
 shows the display above the terminal.
 
-- LZDoom and not GZDoom, because it can draw in software: WebAssembly programs
-  have no GL here.
+- LZDoom draws in software, so it needs no GL. The configuration `doom-demo` has
+  GZDoom with GL.
 - SDL2 is OE-Core's recipe with one patch: its evdev driver writes the picture
   to `/dev/fb0`.
 - libc++ uses WebAssembly's own exceptions. These and Asyncify exclude each
@@ -368,6 +358,16 @@ shows the display above the terminal.
 In Chrome it draws 1280x720 at a steady 200 frames per second, its own default
 limit (2026-12-30, Ryzen 9 9900X, first map, standing still). The image has
 18 MB, with the tests of LZDoom and musl-wasm.
+
+### Weston
+
+The configuration `weston-wasm` (fragment `unkernel/weston-wasm`) adds the Weston
+desktop to that image. The compositor, its clients, Mesa and udev are all compiled to
+WebAssembly. Weston starts at boot: with the page's GL option it draws in GL on the
+page's WebGL2 (`weston-simple-egl`: 60 frames per second at 1280x720, the display's
+limit), else in software, also with the CLI (`--gpu --display=1024x768`). The icon in
+the panel opens a terminal. The image has 88 MB (erofs), as
+each of the GL examples has all of Mesa linked in.
 
 ## Weston and Flutter
 
@@ -390,24 +390,23 @@ virtual terminals; without its `SEATD_VTBOUND=0` for seatd, Weston ends with
 
 ## A Yocto build in the browser
 
-The example configuration `yocto-dev` builds `unkernel-image-yocto-dev`: an image with
-everything that builds `core-image-minimal` of the Yocto LTS release
-(6.0 wrynose), in the guest. Its user space is aarch64, because the Yocto
-Project's sstate mirror has native tools only for aarch64 and x86_64 build hosts.
+The example configuration `yocto-dev` builds `unkernel-image-yocto-dev`: an image
+that builds a Yocto image itself, in the browser. All of it is WebAssembly:
+BitBake's Python, clang, the shells and the tools for packages and images.
 
 ```sh
 bitbake unkernel-image-yocto-dev
 meta-unkernel/scripts/yocto-cache.sh ~/yocto-cache       # once, on this PC: the cache disk
-ln -s ~/yocto-cache/yocto-cache.erofs tmp/deploy/images/unkernel/
-python3 meta-unkernel/scripts/serve.py tmp/deploy/images/unkernel
-# http://127.0.0.1:8080/unkernel-web/?image=../unkernel-image-yocto-dev-unkernel.rootfs.erofs
-#   &cpus=8&mem=4095&disk=40&more=../yocto-cache.erofs&net=0
+ln -s ~/yocto-cache/yocto-cache.erofs tmp/deploy/images/unkernel-wasm32/
+python3 meta-unkernel/scripts/serve.py tmp/deploy/images/unkernel-wasm32
+# http://127.0.0.1:8080/unkernel-web/?image=../unkernel-image-yocto-dev-unkernel-wasm32.rootfs.erofs
+#   &mem=4095&disk=8&more=../yocto-cache.erofs&net=0
 ```
 
 In the guest's terminal:
 
 ```sh
-yocto-build           # core-image-minimal; or: yocto-build TARGET, yocto-build -c cleansstate TARGET
+yocto-build           # unkernel-image-hello; or: yocto-build TARGET, yocto-build -c cleansstate TARGET
 tmux                  # and in a second pane: htop
 ```
 
@@ -417,26 +416,21 @@ small layer with Hello World, its recipe and the image. Change it, and press
 the build in VS Code's terminal. The page's button **Boot the image** then boots
 the result, where `helloworld` runs.
 
-- **The cache disk** (2 GB) holds the layers, the finished parts from the
-  mirror, the hash equivalence database and uninative, so the build needs no
-  network. Without the disk `yocto-build` fetches all of that; in the browser
-  this needs a relay (see [Network](#network)). It is too large for GitHub
-  Pages, which takes 1 GB for a whole site.
-- **A small image** for GitHub Pages: `yocto-cache.sh ~/small-cache unkernel-image-hello`
-  makes a disk of 0.6 GB for an image of 5 MB, with BusyBox and Hello World and
-  without poky's test packages. The script builds it on the PC first, because
-  the mirror has no such parts. With that disk `yocto-build` builds this image.
+- **The image** `unkernel-image-hello` is `core-image-minimal` with Hello World,
+  for the machine `unkernel-wasm32`, the one that it is built on.
+- **The cache disk** (0.4 GB) holds the layers and the finished parts of the
+  target, so the build needs no network. The script builds them on the PC first.
+  `yocto-cache.sh ~/small-cache hello` makes a disk for the package only.
   `PAGES_DISK=<the disk> scripts/publish-pages.sh ...` publishes it along with
-  the example's page, which attaches it by itself. The target `hello`, only the
-  package, needs 0.3 GB.
-- **BitBake runs on a Python in WebAssembly**, not on the aarch64 one that
-  unkernel has to translate. The multiconfig `unkernel-wasm32` builds it in the
-  same run; the recipe `yocto-dev-python` puts it in the image, with stand-ins
-  for what WebAssembly lacks (no memory shared between processes, no ctypes).
-  Under pseudo the image's own Python runs. `YOCTO_PYTHON=native yocto-build`
-  uses that one for everything. To leave the wasm one out of the image, and its
-  toolchain out of the build, drop the last two lines of the fragment
-  `unkernel/yocto-dev`.
+  the example's page, which attaches it by itself.
+- **No native parts**: nobody has finished ones for a build machine of
+  WebAssembly. BitBake takes the image's own tools for them (`ASSUME_PROVIDED`),
+  and the signatures of the target's parts are given, as in the extensible SDK
+  (`conf/guest.conf` in the recipe `yocto-dev`). A target that needs another
+  native tool does not build.
+- **root builds**, without pseudo, which needs a dynamic linker. `yocto-build`
+  changes to root itself.
+- BitBake and OE-Core on the disk have one patch each (`scripts/yocto-cache-patches`).
 - **VS Code**: the button opens the workbench of code-server in a new tab. It
   runs in the browser, not in the guest, and reaches the guest's files and
   terminals through the page, which has to stay open. Changes made elsewhere
@@ -447,54 +441,40 @@ the result, where `helloworld` runs.
 - `?mem=` is in MiB, at most 4095. `?disk=` is in GiB, in the browser's private
   file system; Reset deletes it. `?more=` is another disk, read-only.
 
-Measured on a Ryzen 9 9900X, without a network. In Chrome with 16 CPUs and
-nothing else running (2026-12-30):
+Measured in Chrome on a Ryzen 9 9900X, with 24 CPUs and without a network
+(2026-12-31). In a Chrome without `WebAssemblyTrapHandler`, such as the one from
+Flathub, it was about 1 min 15 s:
 
-| | |
-|---|---|
-| `unkernel-image-hello` from an empty disk | 7 min 24 s |
-| The same image again after a change to `hello.c` | 3 min 7 s |
-
-While the PC was busy with other builds (2026-12-29 and 2026-12-30):
-
-| | |
-|---|---|
-| Start BitBake and read 951 recipes, Python in WebAssembly | 37 s |
-| The same with the aarch64 Python | 512 s |
-| `core-image-minimal` from an empty disk, 8 CPUs, CLI | 10 min 27 s |
-| The package `hello` from an empty disk, 16 CPUs, Chrome | 6 min 20 s |
-| Boot of `unkernel-image-hello` in a second tab, 2 CPUs | 0.7 s to 5.7 s |
-
-Only BitBake's Python is WebAssembly. The other programs of the image and of the
-build, the compiler included, are aarch64. For the package `hello` the compiler
-ran for about 2 s; most of the time went into the start and into unpacking 447
-finished parts.
+| | WebAssembly | before, with aarch64 tools |
+|---|---|---|
+| `unkernel-image-hello` from an empty disk | about 2 min 5 s | 7 min 24 s |
 
 ## Tiny
 
-`DISTRO = "unkernel-tiny"` boots to a shell from about 1.3 MB of compressed
-downloads:
+`DISTRO = "unkernel-tiny"` boots to a shell from about 1.2 MB of compressed
+downloads. Its programs are WebAssembly:
 
 | | gzipped |
 |---|---|
-| `unkernel-web/unkernel.wasm` | 758 kB |
-| `unkernel-image-tiny-unkernel.rootfs.cpio.gz` | 379 kB |
-| `unkernel-web/unkernel.mjs` | 101 kB |
-| xterm.js | 70 kB |
+| `unkernel-web/unkernel.wasm` | 716 kB |
+| `unkernel-image-tiny-unkernel-wasm32.rootfs.cpio.gz` | 332 kB |
+| `unkernel-web/unkernel.mjs` | 117 kB |
+| xterm.js | 67 kB |
 
 - The image is an initramfs: one static busybox (musl) and
   `unkernel-tiny-init` (inittab, profile, the root user). No disk, overlay,
   `user`, sudo or kwbox, so the SDK's `exec()`, `spawn()` and mounts do not
   work in it.
 - The kernel starts from `allnoconfig` plus `files/config/tiny.config`: no
-  network, block devices, disk file systems, graphics or sound; one CPU, so the
-  page needs no cross-origin isolation. No base initramfs is bundled
+  network, block devices, disk file systems, graphics or sound. Programs in
+  WebAssembly need its support for several CPUs, and that the page is
+  cross-origin isolated, which `coi-serviceworker.min.js` does. No base initramfs is bundled
   (`UNKERNEL_BASE = "0"`).
 - `unkernel-web-tiny` replaces `unkernel-web`: the part of the SDK that a
   terminal needs, and a page that boots the image. Any static server will do:
 
   ```sh
-  cd tmp/deploy/images/unkernel && python3 -m http.server
+  cd tmp/deploy/images/unkernel-wasm32 && python3 -m http.server
   # http://127.0.0.1:8000/unkernel-web/
   ```
 
@@ -549,6 +529,25 @@ Binaryen and Node.js.
 
 - Building the GL renderer (emscripten) and the Vulkan translator (cargo,
   wasm32) of the SDK: taken from the 0.3.0 npm release.
+
+## Credits
+
+What this layer has from others, besides unkernel itself:
+
+- **kwprog**, by which the kernel runs programs in WebAssembly: Pooya Parsa's (pi0x) pull request
+  [470](https://github.com/pithings/unkernel/pull/470) to unkernel. We extended it to all of Linux's
+  system calls and moved the start of programs into the kernel.
+- **System calls in the program's own thread**: the idea of a direct call is from the same author's
+  pull requests [446](https://github.com/pithings/unkernel/pull/446),
+  [454](https://github.com/pithings/unkernel/pull/454), [455](https://github.com/pithings/unkernel/pull/455)
+  and [460](https://github.com/pithings/unkernel/pull/460). That a CPU changes to another thread when a
+  program waits is as in [tombl/linux](https://github.com/tombl/linux) by Tom. The code is ours.
+- **A child starts on an idle CPU**: quake's pull request
+  [495](https://github.com/pithings/unkernel/pull/495), and looking for work before a CPU sleeps is as in
+  [501](https://github.com/pithings/unkernel/pull/501).
+- **musl**, **Binaryen** (Asyncify and the base of our pass for shared memory) and **LLVM**.
+
+What we tried, took or left, and why: [docs/webassembly-decisions.md](docs/webassembly-decisions.md).
 
 ## License
 
