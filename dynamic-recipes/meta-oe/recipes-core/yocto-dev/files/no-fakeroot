@@ -1,0 +1,3 @@
+#!/bin/sh
+# In place of pseudo: in this guest root builds. BitBake ends pseudo with -S.
+[ "$1" = -S ] || exec "$@"

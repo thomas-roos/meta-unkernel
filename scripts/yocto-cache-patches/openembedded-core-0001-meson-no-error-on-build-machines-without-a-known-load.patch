@@ -1,0 +1,21 @@
+From: Thomas Roos <thomas@roosesweb.de>
+Subject: [PATCH] meson: no error on build machines without a known loader
+
+generate_native_link_template() sets loader only for the architectures
+it knows, but asks for it on all of them. On others parsing ends with
+
+  UnboundLocalError: cannot access local variable 'loader'
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+--- a/meta/recipes-devtools/meson/meson_1.12.1.bb
++++ b/meta/recipes-devtools/meson/meson_1.12.1.bb
+@@ -47,6 +47,7 @@
+            '-Wl,--allow-shlib-undefined'
+         ]
+     build_arch = d.getVar('BUILD_ARCH')
++    loader = None
+     if 'x86_64' in build_arch:
+         loader = 'ld-linux-x86-64.so.2'
+     elif 'i686' in build_arch:
