@@ -32,7 +32,7 @@
   (Linux compiled to WebAssembly). Everything runs in this tab. <span id="status"></span> <span id="netStatus"></span>
 </header>
 <form id="opts">
-  <label>CPUs <input type="number" name="cpus" min="1" max="16"></label>
+  <label>CPUs <input type="number" name="cpus" min="1" max="32"></label>
   <label><input type="checkbox" name="persist" checked> Keep changes in this browser</label>
   <label><input type="checkbox" name="reset"> Start from an empty disk</label>
   <label>Display <select name="display">
@@ -86,11 +86,11 @@ document.title = `meta-unkernel: ${document.querySelector("header b").textConten
 // ?disk=<GiB>: a larger disk than 4 GiB, in the browser's private file system, which is faster too;
 // ?more=<url>: another disk, read-only (scripts/yocto-cache.sh makes one);
 // ?boot=1 boots at once (Reboot and Reset use it).
-// CPUs: all host threads (the kernel's NR_CPUS caps at 16) when the page is
+// CPUs: all host threads (the kernel takes NR_CPUS at most) when the page is
 // cross-origin isolated, else one. More than one runs the kernel in a worker
 // (a CPU waiting for another may not block the page).
 form.cpus.value = Number(params.get("cpus")) ||
-  (self.crossOriginIsolated ? Math.min(navigator.hardwareConcurrency || 1, 16) : 1);
+  (self.crossOriginIsolated ? Math.min(navigator.hardwareConcurrency || 1, 32) : 1);
 form.persist.checked = params.get("persist") !== "0";
 form.reset.checked = params.get("reset") === "1";
 if (params.has("display")) form.display.value = params.get("display");
@@ -245,7 +245,7 @@ function serveEditor(vm, name) {
 }
 
 async function boot() {
-  const cpus = Math.max(1, Math.min(16, Number(form.cpus.value) || 1));
+  const cpus = Math.max(1, Math.min(32, Number(form.cpus.value) || 1));
   const term = new Terminal({ convertEol: false, fontSize: 14, theme: { background: "#0b1020" } });
   const fit = new FitAddon();
   term.loadAddon(fit);
@@ -360,7 +360,7 @@ async function boot() {
       try {
         status.textContent = "Reading the image...";
         const blob = URL.createObjectURL(new Blob([await readGuestFile(vm, form.built.value)]));
-        open(`?${new URLSearchParams({ image: blob, title: form.built.value, persist: "0", net: "0", cpus: "2", boot: "1" })}`);
+        open(`?${new URLSearchParams({ image: blob, title: form.built.value, persist: "0", net: "0", boot: "1" })}`);
         status.textContent = said;
       } catch (e) { status.textContent = `No image: ${e.message}`; }
     };
