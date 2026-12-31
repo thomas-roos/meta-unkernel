@@ -4,33 +4,37 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>unkernel tiny</title>
+<script src="coi-serviceworker.min.js"></script>
 <link rel="stylesheet" href="xterm/xterm.css">
 <script src="xterm/xterm.js"></script>
 <script src="xterm/addon-fit.js"></script>
 <style>
-  html, body { margin: 0; height: 100%; background: #0b1020; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0b1020; }
   #term { height: 100%; box-sizing: border-box; padding: 8px; }
 </style>
 </head>
 <body>
 <div id="term"></div>
 <script type="module">
-import { createKernel } from "./unkernel.mjs";
 // ?image=<url>: the initramfs, default this build's unkernel-image-tiny.
-const image = new URLSearchParams(location.search).get("image") || "../unkernel-image-tiny-unkernel.rootfs.cpio.gz";
+const image = new URLSearchParams(location.search).get("image") || "../unkernel-image-tiny-@MACHINE@.rootfs.cpio.gz";
 const term = new Terminal({ fontSize: 14, theme: { background: "#0b1020" } }), fit = new FitAddon.FitAddon();
 term.loadAddon(fit);
 term.open(document.getElementById("term"));
 fit.fit();
-const vm = await createKernel({
-  initrd: image,
+// Several CPUs and programs in WebAssembly need shared memory: coi-serviceworker.min.js reloads the page once for it.
+const vm = new Worker("./unkernel.mjs", { type: "module" });
+vm.postMessage({
+  initrd: new URL(image, location.href).href,
+  // All of them; the kernel has room for 32.
+  cpus: navigator.hardwareConcurrency || 2,
   memoryMiB: 64,
   consoleSize: { cols: term.cols, rows: term.rows },
-  onOutput: (bytes) => term.write(bytes),
-}).catch((e) => { term.write(`${e.message}\r\n`); throw e; });
-term.onData((d) => vm.write(d));
-addEventListener("resize", () => { fit.fit(); vm.resize(term.cols, term.rows); });
-vm.exited.then(({ kind }) => term.write(`\r\nThe machine stopped (${kind}). Reload to boot again.\r\n`));
+});
+vm.onmessage = ({ data }) => term.write(typeof data === "string" ? `\r\n${data}\r\n` : data);
+vm.onerror = (e) => term.write(`\r\n${e.message || "The worker did not start."}\r\n`);
+term.onData((input) => vm.postMessage({ input }));
+addEventListener("resize", () => { fit.fit(); vm.postMessage({ size: { cols: term.cols, rows: term.rows } }); });
 term.focus();
 </script>
 </body>
