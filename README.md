@@ -308,6 +308,21 @@ the PC. All have the same sources and optimisation. In milliseconds:
 
 The aarch64 system boots with systemd, the one in WebAssembly with BusyBox's init.
 
+### Some packages in WebAssembly, the rest aarch64
+
+The kernel runs both kinds in one image. The fragment `unkernel/wasm32-packages` builds
+the packages you name for WebAssembly too, and puts them first in `PATH` of an image for
+`MACHINE = "unkernel"`:
+
+```sh
+bitbake-config-build enable-fragment unkernel/wasm32-packages
+echo 'WASM32_PACKAGES = "gawk gzip python3"' >> conf/local.conf   # the default
+bitbake core-image-minimal
+```
+
+There `awk` is about 20 times and `gzip` 5 times as fast as the aarch64 one. Limits:
+[docs/webassembly-decisions.md](docs/webassembly-decisions.md).
+
 ### WebAssembly as an architecture
 
 With `MACHINE = "unkernel-wasm32"` (and `DISTRO = "unkernel-wasm"`) `wasm32` is
