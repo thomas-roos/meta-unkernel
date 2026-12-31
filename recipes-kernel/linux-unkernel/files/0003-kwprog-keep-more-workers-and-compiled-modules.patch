@@ -1,0 +1,50 @@
+kwprog: keep more workers and compiled modules
+
+A build starts many short programs on all CPUs at once. With only 4 idle
+workers kept, most starts made a new one, and with 16 compiled modules kept,
+more than 16 different tools in turn were compiled again each time.
+
+16 CPUs, 16 programs at a time: 0.65 -> 0.2 ms for each start. 30 different
+tools in turn: 2.2 -> 1.0 ms.
+
+Upstream-Status: Pending
+---
+diff --git a/js/core/prog-serve.ts b/js/core/prog-serve.ts
+index 0a7ef688..5bb2cbe2 100644
+--- a/js/core/prog-serve.ts
++++ b/js/core/prog-serve.ts
+@@ -36,9 +36,10 @@ export const RUNNING_MAX = 256;
+ /**
+  * Workers kept for the next program, for so long (ms), and only with a memory of at most so many pages of 64 KiB: a
+  * worker holds what its last program had until the engine looks, which without another program it does not do. A new
+- * one takes some 25 ms more to start. Zig's programs begin with 257 pages, a stack of 16 MiB.
++ * one takes some 25 ms more to start. One for each CPU: with fewer, short programs started on all CPUs at once took
++ * 0.65 ms each instead of 0.2 (16 CPUs). Zig's programs begin with 257 pages, a stack of 16 MiB.
+  */
+-const IDLE_WORKERS = 4, IDLE_MS = 30000, IDLE_PAGES = 512;
++const IDLE_WORKERS = 4, IDLE_WORKERS_MAX = 32, IDLE_MS = 30000, IDLE_PAGES = 512;
+ 
+ /**
+  * V8 13.6 (Node 24) may free the machine code between wasm and an imported
+@@ -331,7 +332,7 @@ export class ProgServer {
+ 		const strings = window.subarray(ARGS_HEADER, ARGS_HEADER + argvLen), end = strings.indexOf(0);
+ 
+ 		if (!shared) this.bell ??= new Int32Array(new SharedArrayBuffer(4));
+-		this.#pool ??= new WorkerPool(spawn, IDLE_WORKERS, this.#counts, IDLE_MS);
++		this.#pool ??= new WorkerPool(spawn, Math.min(Math.max(IDLE_WORKERS, this.#opts.cpus), IDLE_WORKERS_MAX), this.#counts, IDLE_MS);
+ 		let worker: ProgramWorker | undefined;
+ 		try {
+ 			keep();
+diff --git a/js/core/prog.ts b/js/core/prog.ts
+index 4ecae036..dde82472 100644
+--- a/js/core/prog.ts
++++ b/js/core/prog.ts
+@@ -115,7 +115,7 @@ export class ProgHost {
+ 	#heldBytes = 0;
+ 	#counts = { cached: 0 };
+ 	/** Compiled code takes several times its module's size. */
+-	#cache = new ModuleCache(16, 128 << 20, this.#counts);
++	#cache = new ModuleCache(128, 128 << 20, this.#counts);
+ 	/** The programs that run. */
+ 	readonly server: ProgServer;
+ 	/**
