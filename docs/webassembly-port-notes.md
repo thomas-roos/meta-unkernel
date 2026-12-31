@@ -96,6 +96,11 @@ versions move on, so check before relying on a detail.
   - Now (patch 0016) all programs' gates are in one memory, idle workers forget
     theirs when there is no room, and with 16 programs or more each does when its
     program ends.
+  - Only idle workers can be told. So get the memory first, and take the worker for
+    the new program after that. In v0.3.0+git-6656134 it was the other way round:
+    with 2 CPUs 19 of 6000 starts failed ("Segmentation fault"), each after 1.5 s,
+    as one worker ran all programs and had all their memories. With 24 CPUs it did
+    not show, so **test with 2 CPUs too**. Corrected: 0 of 12000, with 2 and 4 CPUs.
   - BitBake runs at most 8 tasks (`guest.conf`), which is as fast as 24.
   - To look: count the areas without access in `/proc/<pid>/maps` of the tab.
 

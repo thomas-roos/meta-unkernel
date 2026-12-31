@@ -13,6 +13,10 @@ not allocate memory". After it, idle workers held 98 areas.
 Have all gates in one memory. And if there is no room for a program's
 memory, tell the idle workers to forget theirs, and try again.
 
+Do so before a worker is taken for it. With few CPUs it is the same worker
+each time, which then has all the memories, and was not told to forget them:
+with 2 CPUs 19 of 6000 starts of a program failed, each after 1.5 seconds.
+
 Upstream-Status: Pending
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
@@ -103,12 +107,20 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  	#u8: Uint8Array | undefined;
  	#kernel(): Uint8Array {
  		const { buffer } = this.#opts.memory();
-@@ -345,17 +379,16 @@
+@@ -338,6 +372,8 @@
+ 		let worker: ProgramWorker | undefined;
+ 		try {
+ 			keep();
++			// Before the worker is taken: that one has most of the ended programs' memories, and only idle ones are told.
++			const program = parent?.program ?? (compiled.memory?.shared ? this.#memory(compiled.memory.initial, compiled.memory.maximum!) : undefined);
+ 			worker = this.#pool.take();
+ 			let memory = shared ? this.#opts.memory() : this.#memories.get(worker);
+ 			if (!memory || (!shared && memory.buffer.byteLength < WINDOW + len)) {
+@@ -345,17 +381,15 @@
  				memory = new WebAssembly.Memory({ initial: pages, maximum: pages, shared: true });
  				this.#memories.set(worker, memory);
  			}
 -			const program = parent?.program ?? (compiled.memory?.shared ? new WebAssembly.Memory({ initial: compiled.memory.initial, maximum: compiled.memory.maximum!, shared: true }) : undefined);
-+			const program = parent?.program ?? (compiled.memory?.shared ? this.#memory(compiled.memory.initial, compiled.memory.maximum!) : undefined);
  			const bytes = new Uint8Array(memory.buffer), channel = shared ? call : 0, at = shared ? pa : WINDOW;
  			if (shared) bytes.fill(0, channel, channel + WINDOW); // a start before this one failed, perhaps
  			else {
@@ -124,7 +136,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  				bytes, at: at + args, pa: pa + args, va: va + BigInt(args), len: len - args, call, clock, name: new TextDecoder().decode(end < 0 ? strings : strings.subarray(0, end)),
  			};
  			this.#setClock(s);
-@@ -383,7 +416,7 @@
+@@ -383,7 +417,7 @@
  				t: "start-direct", module: compiled.module, ...(shared && this.#opts.kernel && { kernel: this.#opts.kernel }),
  				...(compiled.memory && { memoryType: { initial: compiled.memory.initial, ...(compiled.memory.maximum === undefined ? {} : { maximum: compiled.memory.maximum }) } }),
  				name: s.name, program, ...(of && { thread: arg! }),
