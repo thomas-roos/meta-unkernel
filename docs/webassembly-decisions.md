@@ -611,8 +611,23 @@ the other. A program is static, so it needs nothing else from its architecture.
 aarch64 stays for what WebAssembly cannot do here: libraries loaded at run time,
 programs that make code at run time, and Flutter.
 
-Not there yet: a way to choose the packages. The idea is a list in the image's
-configuration, for example `WASM32_PACKAGES = "gawk gzip python3"`. A multiconfig builds
-them for `unkernel-wasm32`, and the image gets them in a directory that comes first in
-`PATH`, so the aarch64 ones stay as they are. OE-Core's multilib would be the usual way
-for two architectures in one image, but it wants the same C library for both.
+The fragment `unkernel/wasm32-packages` chooses the packages: `WASM32_PACKAGES`, by default
+`gawk gzip python3`. The multiconfig `wasm32` builds them into `wasm32-packages-image`, an
+archive with programs only, and `wasm32-packages.bbclass` unpacks it in the image in
+`/usr/lib/wasm32`. `/etc/profile.d/wasm32.sh` puts that first in `PATH`, so the aarch64
+ones stay as they are. Measured in `core-image-minimal`, 24 CPUs, against its BusyBox:
+
+| | WebAssembly | aarch64 |
+|---|---|---|
+| `awk`, loop of 3 million | 0.36 s | 8.5 s |
+| `gzip`, 20 MB | 0.56 s | 3.2 s |
+
+The image grows from 28 to 52 MB, most of it Python.
+
+- OE-Core's multilib would be the usual way for two architectures in one image, but it
+  wants the same C library for both.
+- Only login shells and what they start get this `PATH`. Services of systemd and scripts
+  that name `/usr/bin/awk` still run the aarch64 program.
+- BusyBox is left out of the archive: it would take the place of all commands.
+- Only `/usr`, `/bin`, `/sbin` and `/lib` of the packages are taken. A package that needs its
+  own files in `/etc` has to find them in the aarch64 image.
