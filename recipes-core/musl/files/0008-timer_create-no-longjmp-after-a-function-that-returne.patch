@@ -1,0 +1,43 @@
+timer_create: no longjmp() after a function that returned
+
+With SIGEV_THREAD the timer's thread left each call of the function by longjmp(), though
+that is needed only if the function ends its thread. In a WebAssembly program without
+fork() (-mno-fork) there is no longjmp(): LZDoom, whose limit of frames is such a timer,
+ended with its first tick. Tested by nofork-test in musl-wasm-tests.
+
+Upstream-Status: Pending
+---
+--- a/src/time/timer_create.c
++++ b/src/time/timer_create.c
+@@ -26,7 +26,7 @@ static void timer_handler(int sig, siginfo_t *si, void *ctx)
+ {
+ }
+ 
+-static void cleanup_fromsig(void *p)
++static void reset_thread(void)
+ {
+ 	pthread_t self = __pthread_self();
+ 	__pthread_tsd_run_dtors();
+@@ -37,6 +37,11 @@ static void cleanup_fromsig(void *p)
+ 	self->canceldisable = 0;
+ 	self->cancelasync = 0;
+ 	__reset_tls();
++}
++
++static void cleanup_fromsig(void *p)
++{
++	reset_thread();
+ 	longjmp(p, 1);
+ }
+ 
+@@ -73,7 +78,9 @@ static void *start(void *arg)
+ 		if (si.si_code == SI_TIMER && !setjmp(jb)) {
+ 			pthread_cleanup_push(cleanup_fromsig, jb);
+ 			notify(val);
+-			pthread_cleanup_pop(1);
++			/* Only a function that ends its thread needs the longjmp(). */
++			pthread_cleanup_pop(0);
++			reset_thread();
+ 		}
+ 		if (self->timer_id < 0) break;
+ 	}

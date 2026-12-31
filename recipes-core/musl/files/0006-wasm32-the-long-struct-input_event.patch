@@ -1,0 +1,20 @@
+wasm32: the kernel's own struct input_event
+
+The kernel's header takes a short struct input_event if __BITS_PER_LONG is 32 and libc says
+that its time_t has 64 bits. That is for a 32-bit kernel. The guest's kernel has the 64-bit
+structure, also for these programs. libevdev and libinput have copies of that header, so it
+has to be right for all of them.
+
+Upstream-Status: Inappropriate [port for the kernel of unkernel]
+---
+--- a/include/alltypes.h.in
++++ b/include/alltypes.h.in
+@@ -1,6 +1,8 @@
+ #define __LITTLE_ENDIAN 1234
+ #define __BIG_ENDIAN 4321
++#ifndef __wasm__
+ #define __USE_TIME_BITS64 1
++#endif
+ 
+ TYPEDEF unsigned _Addr size_t;
+ TYPEDEF unsigned _Addr uintptr_t;

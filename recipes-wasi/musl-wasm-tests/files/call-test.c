@@ -6,6 +6,7 @@
 #include <linux/fiemap.h>
 #include <linux/fs.h>
 #include <poll.h>
+#include <sched.h>
 #include <setjmp.h>
 #include <pthread.h>
 #include <signal.h>
@@ -14,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/klog.h>
 #include <sys/ioctl.h>
 #include <sys/file.h>
 #include <sys/personality.h>
@@ -21,6 +23,8 @@
 #include <sys/resource.h>
 #include <sys/sendfile.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
+#include <sys/auxv.h>
 #include <sys/prctl.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -40,6 +44,49 @@ static void check(const char *what, int ok)
 	printf("%s: %s\n", ok ? "PASS" : "FAIL", what);
 	fflush(stdout);
 	failed |= !ok;
+}
+
+/* The linker's zeroing of the .bss is left out (wasm-fresh-memory.py), a program's own memset() must not be. */
+static char many[1 << 20];
+static int all_zero(void)
+{
+	for (size_t i = 0; i < sizeof(many); i++)
+		if (((volatile char *)many)[i]) return 0;
+	return 1;
+}
+static int zero_memory(void)
+{
+	int first = all_zero();
+
+	memset(many, 7, sizeof(many));
+	if (all_zero()) return 0;
+	memset(many, 0, sizeof(many));
+	return first && all_zero();
+}
+
+/* On one CPU, and back. */
+static int one_cpu(void)
+{
+	cpu_set_t all, one, now;
+	int first = 0, ok;
+
+	if (sched_getaffinity(0, sizeof(all), &all)) return 0;
+	while (!CPU_ISSET(first, &all)) first++;
+	CPU_ZERO(&one);
+	CPU_SET(first, &one);
+	ok = !sched_setaffinity(0, sizeof(one), &one) && !sched_getaffinity(0, sizeof(now), &now) && CPU_EQUAL(&one, &now);
+	return !sched_setaffinity(0, sizeof(all), &all) && ok;
+}
+
+/* More than one call can carry: dmesg asks for the whole log. */
+static int kernel_log(void)
+{
+	size_t size = 1 << 20;
+	char *log = malloc(size);
+	int n = log ? klogctl(3, log, size) : -1;
+
+	free(log);
+	return n > 0;
 }
 
 static void handler(int sig)
@@ -436,6 +483,14 @@ static void more_calls(void)
 	/* Some file systems have no such call. */
 	check("a file's extents", fd >= 0 && (ioctl(fd, FS_IOC_FIEMAP, &map.head) ? errno == EOPNOTSUPP :
 	      map.head.fm_mapped_extents > 0 && map.extent[0].fe_length > 0));
+	/* Their codes hold the size of a long, which is another one in the kernel. */
+	int bits = 0;
+	check("a file's flags", !ioctl(a, FS_IOC_GETFLAGS, &bits)); /* in a tmpfs, which has them */
+	uint64_t bytes = 0;
+	int disk = open("/dev/wda", O_RDONLY), block = 0;
+	check("a disk's size", disk < 0 || (!ioctl(disk, BLKGETSIZE64, &bytes) && bytes >= 65536 &&
+	                                    !ioctl(disk, BLKBSZGET, &block) && block >= 512 && block <= 65536));
+	if (disk >= 0) close(disk);
 	close(fd);
 	check("extended attributes", !fsetxattr(a, "trusted.x", "abc", 3, 0) && fgetxattr(a, "trusted.x", NULL, 0) == 3 &&
 	      fgetxattr(a, "trusted.x", buf, 8) == 3 && !memcmp(buf, "abc", 3));
@@ -459,6 +514,9 @@ static void sizes(void)
 	socketpair(AF_UNIX, SOCK_STREAM, 0, pair);
 	check("sendfile() to a socket", sendfile(pair[0], fd, &from, 100) == 7 && from == 10 &&
 	      read(pair[1], buf, sizeof(buf)) == 7 && !memcmp(buf, "3456789", 7));
+	check("memory is zero at the start", zero_memory());
+	check("klogctl() with a large buffer", kernel_log());
+	check("sched_setaffinity()", one_cpu());
 	close(pair[0]);
 	close(pair[1]);
 	close(fd);
@@ -582,6 +640,23 @@ static void cpu_time(void)
 	check("sleeping does not count as CPU time", (clock() - c) / (CLOCKS_PER_SEC / 1000) < 100);
 }
 
+/* Offsets over 4 GB, and what lies behind the end of a call before. */
+static void offsets(void)
+{
+	char a[3] = "", b[3] = "";
+	struct iovec out[] = { { "ab", 2 }, { "cd", 2 } }, in[] = { { a, 2 }, { b, 2 } };
+	off_t far = 5ll << 30;
+	int fd = memfd_create("offsets", 0);
+
+	check("pwritev() at 5 GB", pwritev(fd, out, 2, far) == 4 && lseek(fd, 0, SEEK_END) == far + 4);
+	check("preadv() at 5 GB", preadv(fd, in, 2, far) == 4 && !strcmp(a, "ab") && !strcmp(b, "cd"));
+	check("SEEK_DATA finds the data at 5 GB", lseek(fd, 0, SEEK_DATA) == far);
+	check("SEEK_HOLE finds the hole at 0", lseek(fd, 0, SEEK_HOLE) == 0);
+	check("SEEK_DATA behind the end", lseek(fd, far + 9, SEEK_DATA) == -1 && errno == ENXIO);
+	close(fd);
+	check("getauxval(AT_PAGESZ)", getauxval(AT_PAGESZ) == 4096);
+}
+
 int main(void)
 {
 	void (*volatile first)(int) = handler;
@@ -595,6 +670,7 @@ int main(void)
 	waiting();
 	between();
 	files();
+	offsets();
 	handlers();
 	processes();
 	more_calls();

@@ -1,0 +1,113 @@
+wasm32: signalfd()
+
+A caught signal is only noted in the kernel, so there was nothing for a signalfd() to read.
+What is both blocked and in such a descriptor's mask is left to the kernel now, which keeps
+it pending. Weston, whose event loop needs it, did not start without.
+
+Upstream-Status: Inappropriate [part of the port in 0001]
+---
+--- a/src/internal/wasm32/posix-proc.h
++++ b/src/internal/wasm32/posix-proc.h
+@@ -131,7 +131,8 @@
+  * and a host may have others that do (unkernel: those of a fault, as
+  * SIGSEGV) or that can be caught but not ignored (unkernel: SIGCHLD).
+  */
+-enum { PP_SIG_DFL, PP_SIG_IGN, PP_SIG_CATCH };
++/* PP_SIG_KEEP: unkernel only. It stays pending in the kernel, where a signalfd() finds it. */
++enum { PP_SIG_DFL, PP_SIG_IGN, PP_SIG_CATCH, PP_SIG_KEEP };
+ #define PP_SIGBIT(n) (1ull << ((n) - 1))
+ #define PP_SIG_ALL (~0ull)
+ PP_IMPORT("sigaction") int32_t pp_sigaction(uint32_t signal, uint32_t how);
+--- a/src/internal/wasm32/syscall.c
++++ b/src/internal/wasm32/syscall.c
+@@ -126,6 +126,7 @@
+ 	{ SYS_syncfs, 1, { { I } } },
+ 	{ SYS_timerfd_create, 2, { { I }, { I } } },
+ 	{ SYS_eventfd2, 2, { { I }, { I } } },
++	{ SYS_signalfd4, 4, { { I }, { IN, 0, 8 }, { I }, { I } } },
+ 	{ SYS_pidfd_open, 2, { { I }, { I } } },
+ 	{ SYS_setpriority, 3, { { I }, { I }, { I } } },
+ 	{ SYS_getpriority, 2, { { I }, { I } } },
+@@ -358,6 +359,8 @@
+ static struct k_sigaction action[_NSIG];
+ static _Thread_local uint64_t blocked;
+ static uint64_t caught, asked, taken;
++/* Signals of a signalfd(), and those of them that are blocked: the kernel keeps these for it. */
++static uint64_t in_fd, kept;
+ /* A thread's own, from pthread_kill(): others set them. The first thread's are the process'. */
+ static _Thread_local uint64_t own;
+ static int pid;
+@@ -378,6 +381,31 @@
+ 	else caught &= ~BIT(sig);
+ 	return 0;
+ }
++/*
++ * After a change of `in_fd` or of what is blocked.
++ * shortcut: only what the first thread blocks counts, and a signal that came before is not in the descriptor.
++ */
++static int keep(void)
++{
++	uint64_t want = in_fd & blocked;
++	int r = 0;
++
++	if (__wasm_thread) return 0;
++	for (uint64_t d = want ^ kept; d; d &= d - 1) {
++		int sig = __builtin_ctzll(d) + 1, e;
++
++		if (want & BIT(sig)) {
++			e = pp_sigaction(sig, PP_SIG_KEEP);
++			if (e) { r = -__wasm_errno(e); continue; }
++			caught &= ~BIT(sig);
++			kept |= BIT(sig);
++		} else {
++			kept &= ~BIT(sig);
++			set_how(sig, action[sig].handler);
++		}
++	}
++	return r;
++}
+ /* Which signals this program was started with ignored. */
+ static void ask_ignored(void)
+ {
+@@ -408,7 +436,7 @@
+ 		int same = was == new->handler || ((uintptr_t)was > 1 && (uintptr_t)new->handler > 1);
+ 
+ 		/* Before `asked`, a default may be an ignored one. */
+-		if (!same || (!asked && !new->handler)) r = set_how(sig, new->handler);
++		if (!(kept & BIT(sig)) && (!same || (!asked && !new->handler))) r = set_how(sig, new->handler);
+ 		if (!r) action[sig] = *new;
+ 	}
+ 	return r;
+@@ -848,7 +876,7 @@
+ 	pid = 0;
+ 	taken = 0;
+ 	for (int i = 1; i < _NSIG; i++)
+-		if (caught & BIT(i)) pp_sigaction(i, PP_SIG_CATCH);
++		if ((caught | kept) & BIT(i)) pp_sigaction(i, kept & BIT(i) ? PP_SIG_KEEP : PP_SIG_CATCH);
+ 	for (int i = 0; i < WASM_FDS; i++)
+ 		if (__wasm_cloexec[i / 32] >> i % 32 & 1)
+ 			ul_call(SYS_fcntl64, ul_imm(i), ul_imm(F_SETFD), ul_imm(FD_CLOEXEC));
+@@ -970,6 +998,15 @@
+ 	case SYS_pidfd_open: return mark(LINUX(nr, a, b), 1); /* always */
+ 	case SYS_timerfd_create:
+ 	case SYS_eventfd2: return mark(LINUX(nr, a, b), b & O_CLOEXEC);
++	case SYS_signalfd4: {
++		uint64_t s;
++		r = LINUX(nr, a, b, c, d);
++		if (r < 0) return r;
++		memcpy(&s, P(b), 8);
++		in_fd |= s & ~(BIT(SIGKILL) | BIT(SIGSTOP));
++		keep();
++		return a == -1 ? mark(r, d & O_CLOEXEC) : r;
++	}
+ 	case SYS_pipe2:
+ 		r = LINUX(nr, a, b);
+ 		if (!r) mark(((int *)P(a))[0], b & O_CLOEXEC), mark(((int *)P(a))[1], b & O_CLOEXEC);
+@@ -1063,6 +1100,7 @@
+ 		if (c) memcpy(P(c), &blocked, 8);
+ 		if (b) blocked = a == SIG_BLOCK ? blocked | s : a == SIG_UNBLOCK ? blocked & ~s : s;
+ 		blocked &= ~(BIT(SIGKILL) | BIT(SIGSTOP));
++		if (in_fd) keep();
+ 		return 0;
+ 	}
+ 	case SYS_sigaltstack: /* handlers run where the program is */

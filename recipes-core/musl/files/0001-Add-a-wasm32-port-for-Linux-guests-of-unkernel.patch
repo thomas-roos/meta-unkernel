@@ -994,7 +994,7 @@ index 0000000..398847e
 +/* Returns, and with it _start() goes on: the compiler must not see an exit() here (__wasm_drive()). */
 +static __attribute__((__noinline__)) int run(double unused)
 +{
-+	static size_t aux[2] = { AT_NULL };
++	static size_t aux[] = { AT_PAGESZ, 4096, AT_CLKTCK, 100, AT_NULL };
 +	uint32_t argc, alen, envc, elen;
 +	char **v, *s, *pn;
 +
@@ -1218,7 +1218,7 @@ new file mode 100644
 index 0000000..17fab04
 --- /dev/null
 +++ b/src/internal/wasm32/syscall.c
-@@ -0,0 +1,1253 @@
+@@ -0,0 +1,1276 @@
 +/*
 + * Linux's system calls for a WebAssembly program: those that wait for data
 + * (read, write) are WASI's, the others go to the guest's kernel through
@@ -1381,6 +1381,7 @@ index 0000000..17fab04
 +	{ SYS_gettid, 0 },
 +	{ SYS_syslog, 3, { { I }, { OUTN, 2, 1 }, { I } } },
 +	{ SYS_sched_getaffinity, 3, { { I }, { I }, { OUTN, 1, 1 } } },
++	{ SYS_sched_setaffinity, 3, { { I }, { I }, { INN, 1, 1 } } },
 +	{ SYS_socket, 3, { { I }, { I }, { I } } },
 +	{ SYS_socketpair, 4, { { I }, { I }, { I }, { OUT, 0, 8 } } },
 +	{ SYS_bind, 3, { { I }, { INN, 2, 1 }, { I } } },
@@ -1861,6 +1862,12 @@ index 0000000..17fab04
 +			break;
 +		}
 +		if (cmd >> 30) how = cmd >> 30 == 1 ? UL_IN : cmd >> 30 == 2 ? UL_OUT : UL_INOUT, size = cmd >> 16 & 0x3fff;
++		/* <linux/fs.h> and <linux/ext4.h> name a size_t or a long, 8 bytes in the kernel's code; what is there is an int. */
++		if ((cmd >> 16 & 0x3fff) == 4 && (((cmd & 0xffff) >= 0x1270 && (cmd & 0xffff) <= 0x1272) ||
++		    ((cmd & 0xffff) >= 0x6601 && (cmd & 0xffff) <= 0x6607) || (cmd & 0xffff) == 0x7601 || (cmd & 0xffff) == 0x7602)) {
++			cmd += 4 << 16;
++			if ((cmd & 0xffff) == 0x1272) size = 8; /* BLKGETSIZE64 */
++		}
 +	}
 +	/*
 +	 * A shell blocks SIGTTOU to give the terminal away. The kernel does not know what is blocked, but
@@ -1991,6 +1998,19 @@ index 0000000..17fab04
 +	return fd;
 +}
 +
++/* Does kwwasi, a name of kwbox, carry this program? Then what /proc says of it is kwwasi's. Else the kernel has loaded it as any. */
++static int carried(char *path, size_t size)
++{
++	long n = LINUX(SYS_readlinkat, AT_FDCWD, (long)"/proc/self/exe", (long)path, size - 1);
++	char c;
++
++	if (n < 0) n = 0;
++	path[n] = 0;
++	return n >= 6 && !strcmp(path + n - 6, "/kwbox") &&
++		LINUX(SYS_readlinkat, AT_FDCWD, (long)"/proc/self/fd/" PROGRAM_FD, (long)&c, 1) > 0;
++}
++
++/* This program's file, "" if there is no /proc yet: a kernel that loaded it needs no name for a fork(). */
 +const char *__wasm_self(void)
 +{
 +	/* The interpreter's: its name, the program's path, and the program's argv. */
@@ -1998,7 +2018,8 @@ index 0000000..17fab04
 +	uint32_t n = 0;
 +	int fd;
 +
-+	if (path[0]) return path;
++	if (path[0] || !carried(path, sizeof(path))) return path;
++	path[0] = 0;
 +	fd = LINUX(SYS_openat, AT_FDCWD, (long)"/proc/self/cmdline", O_RDONLY|O_CLOEXEC);
 +	if (fd < 0) return 0;
 +	__wasi_fd_read(fd, &(struct wasi_iovec){ buf, sizeof(buf) - 1 }, 1, &n);
@@ -2120,8 +2141,8 @@ index 0000000..17fab04
 +	}
 +	case SYS_readlinkat:
 +	case SYS_openat:
-+		/* There it is kwwasi, which has this program open. */
-+		if (b && !strcmp(P(b), "/proc/self/exe")) b = (uintptr_t)"/proc/self/fd/" PROGRAM_FD;
++		/* There it may be kwwasi, which has this program open. */
++		if (b && !strcmp(P(b), "/proc/self/exe") && carried((char [PATH_MAX]){ 0 }, PATH_MAX)) b = (uintptr_t)"/proc/self/fd/" PROGRAM_FD;
 +		if (nr == SYS_readlinkat) return LINUX(nr, a, b, c, d);
 +		return mark(LINUX(nr, a, b, c, d), c & O_CLOEXEC);
 +	case SYS_openat2: return mark(LINUX(nr, a, b, c, d), c && *(unsigned long long *)P(c) & O_CLOEXEC);
@@ -2384,6 +2405,8 @@ index 0000000..17fab04
 +			if (r < n || sent == c) return sent;
 +		}
 +	case SYS_recvfrom: return waiting(nr, a, b, (size_t)c < MOST ? c : MOST, d, e, f);
++	/* The log's end, then. */
++	case SYS_syslog: return linux(nr, a, b, (size_t)c < MOST ? c : MOST, 0, 0, 0);
 +	case SYS_connect:
 +	case SYS_sendmsg:
 +	case SYS_recvmsg: return waiting(nr, a, b, c, d, e, f);

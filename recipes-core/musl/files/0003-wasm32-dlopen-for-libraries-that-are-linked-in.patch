@@ -1,0 +1,86 @@
+wasm32: dlopen() for libraries that are linked in
+
+There is no dynamic linker, but programs such as Weston and libraries such as SDL and
+Mesa load parts of themselves by name. With -mdlopen=libNAME.so.1 a program has such a
+library linked in, with a table of what it exports (wasm-dlopen-table.py), and dlopen()
+and dlsym() look there. Any other name fails as before.
+
+Upstream-Status: Inappropriate [part of the port in 0001]
+---
+diff --git a/src/ldso/wasm32/dlopen.c b/src/ldso/wasm32/dlopen.c
+new file mode 100644
+index 00000000..c134e1a5
+--- /dev/null
++++ b/src/ldso/wasm32/dlopen.c
+@@ -0,0 +1,71 @@
++/*
++ * There is no dynamic linker. A program can have libraries linked in that it
++ * loads by name, though: -mdlopen=libNAME.so.1 for each has the linker make a
++ * table of what they export (wasm-dlopen-table.py), which is looked up here.
++ */
++#include <dlfcn.h>
++#include <string.h>
++#include "dynlink.h"
++
++struct symbol { const char *name; void *value; };
++extern weak const struct { const char *name; int n; const struct symbol *symbols; } __wasm_dl_libraries[];
++#define ALL ((void *)1)
++
++/* libNAME.so and libNAME.so.1 are the same one, wherever they are. */
++static int same(const char *a, const char *b)
++{
++	const char *s = strrchr(a, '/'), *e;
++	size_t n;
++
++	if (s) a = s + 1;
++	e = strstr(a, ".so");
++	n = e ? e - a + 3 : strlen(a);
++	return !strncmp(a, b, n) && (!b[n] || b[n] == '.');
++}
++
++void *dlopen(const char *file, int mode)
++{
++	if (!file) return ALL;
++	for (int i = 0; __wasm_dl_libraries && __wasm_dl_libraries[i].name; i++)
++		if (same(file, __wasm_dl_libraries[i].name)) return (void *)(__wasm_dl_libraries + i);
++	__dl_seterr("%s: not linked into this program (-mdlopen=)", file);
++	return 0;
++}
++
++static int known(void *p)
++{
++	for (int i = 0; __wasm_dl_libraries && __wasm_dl_libraries[i].name; i++)
++		if (p == __wasm_dl_libraries + i) return 1;
++	return 0;
++}
++
++static void *find(int i, const char *s)
++{
++	const struct symbol *a = __wasm_dl_libraries[i].symbols;
++	int from = 0, to = __wasm_dl_libraries[i].n;
++
++	while (from < to) {
++		int at = (from + to) / 2, c = strcmp(s, a[at].name);
++		if (!c) return a[at].value;
++		if (c < 0) to = at;
++		else from = at + 1;
++	}
++	return 0;
++}
++
++hidden void *__dlsym(void *restrict p, const char *restrict s, void *restrict ra)
++{
++	void *r = known(p) ? find((__typeof__(&*__wasm_dl_libraries))p - __wasm_dl_libraries, s) : 0;
++
++	/* As those that a library needs belong to it as well. */
++	for (int i = 0; !r && __wasm_dl_libraries && __wasm_dl_libraries[i].name; i++) r = find(i, s);
++	if (!r) __dl_seterr("Symbol not found: %s", s);
++	return r;
++}
++
++hidden int __dl_invalid_handle(void *p)
++{
++	if (p == ALL || known(p)) return 0;
++	__dl_seterr("Invalid library handle %p", p);
++	return 1;
++}

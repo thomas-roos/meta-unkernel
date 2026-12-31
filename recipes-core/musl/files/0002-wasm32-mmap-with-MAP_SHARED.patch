@@ -1,0 +1,273 @@
+wasm32: mmap() with MAP_SHARED
+
+For programs that are linked with -mshared-mmap: Binaryen's map-memory gives them the
+guest's memory as a second one, at the addresses from 2 GiB. The kernel (kwprog) says
+where the pages of a mapping are there and keeps them, for a child of fork() too. In other
+programs it fails with ENODEV for a file as before, and nothing of this is linked.
+
+read() and write() from and to such memory go by a copy; other calls that are given an
+address of it fail with EFAULT.
+
+Upstream-Status: Inappropriate [part of the port in 0001]
+---
+diff --git a/src/internal/wasm32/syscall.c b/src/internal/wasm32/syscall.c
+index 82ec13c5..7a832a91 100644
+--- a/src/internal/wasm32/syscall.c
++++ b/src/internal/wasm32/syscall.c
+@@ -251,13 +251,20 @@ hidden void __wasm_memory_unlock(void)
+ }
+ #define LOCKED(x) ({ __wasm_memory_lock(); __typeof__(x) r_ = (x); __wasm_memory_unlock(); r_; })
+ 
++#pragma weak __wasm_map_table
++#pragma weak __wasm_shared_map
++#pragma weak __wasm_shared_unmap
++#pragma weak __wasm_shared_sync
++#pragma weak __wasm_shared_resize
++#define IS_SHARED(at) (&__wasm_map_table && (size_t)(at) >> 31)
++
+ static size_t grow(size_t n)
+ {
+ 	size_t at, have = __builtin_wasm_memory_size(0) << 16;
+ 
+ 	if (!top) top = UP((size_t)__heap_base);
+ 	at = top;
+-	if (n > -at - PAGE) return 0;
++	if (n > (&__wasm_map_table ? 0x80000000u : -PAGE) - at) return 0;
+ 	if (at + n > have && __builtin_wasm_memory_grow(0, (at + n - have + 0xffff) >> 16) == (size_t)-1) return 0;
+ 	top += n;
+ 	return at;
+@@ -302,6 +309,7 @@ static long unmap(size_t at, size_t n)
+ }
+ hidden long __wasm_unmap(size_t at, size_t n)
+ {
++	if (IS_SHARED(at)) return __wasm_shared_unmap(at, n);
+ 	return LOCKED(unmap(at, n));
+ }
+ hidden long __wasm_syscall(long, long long, long long, long long, long long, long long, long long);
+@@ -587,6 +595,22 @@ static long io(int nr, int fd, const struct wasi_iovec *v, int n, long long at)
+ {
+ 	int e, w = nr == SYS_write || nr == SYS_pwrite64;
+ 
++	/* What is in a shared mapping goes by a copy. */
++	for (int i = 0; i < n; i++)
++		if (IS_SHARED(v[i].base) && v[i].len) {
++			struct wasi_iovec one = { 0, v[i].len < 1u << 20 ? v[i].len : 1u << 20 };
++			long r;
++
++			if (i) return io(nr, fd, v, i, at);
++			r = LOCKED(map(one.len));
++			if ((unsigned long)r > -4096ul) return r;
++			one.base = (void *)r;
++			if (w) memcpy(one.base, v->base, one.len);
++			r = io(nr, fd, &one, 1, at);
++			if (r > 0 && !w) memcpy(v->base, one.base, r);
++			LOCKED(unmap((size_t)one.base, one.len));
++			return r;
++		}
+ 	for (;;) {
+ 		uint32_t done = 0;
+ 
+@@ -970,8 +994,12 @@ static long call(long nr, arg a, arg b, arg c, arg d, arg e, arg f)
+ 		if (!r && (b == FIOCLEX || b == FIONCLEX)) mark(a, b == FIOCLEX);
+ 		return r;
+ 
+-	case SYS_mmap2: return d & MAP_ANONYMOUS ? d & MAP_FIXED ? -EINVAL : LOCKED(map(b)) : map_file(b, d, e, f);
++	case SYS_mmap2:
++		if (&__wasm_map_table && (d & MAP_TYPE) != MAP_PRIVATE) return __wasm_shared_map(b, c, d, e, f);
++		return d & MAP_ANONYMOUS ? d & MAP_FIXED ? -EINVAL : LOCKED(map(b)) : map_file(b, d, e, f);
+ 	case SYS_munmap: return __wasm_unmap(a, b);
++	case SYS_mremap: return IS_SHARED(a) ? __wasm_shared_resize(a, b, c, d) : -ENOSYS;
++	case SYS_msync: return IS_SHARED(a) ? __wasm_shared_sync(a, b, c) : 0;
+ 	case SYS_brk: return LOCKED(do_brk(a));
+ 	case SYS_madvise:
+ 	case SYS_mprotect:
+diff --git a/src/internal/wasm32/unkernel-linux.h b/src/internal/wasm32/unkernel-linux.h
+index 45a4bd7c..53866856 100644
+--- a/src/internal/wasm32/unkernel-linux.h
++++ b/src/internal/wasm32/unkernel-linux.h
+@@ -38,6 +38,17 @@ struct ul_arg {
+ /* One system call: -ENOSYS when it is not one of those kwwasi does. */
+ UL_IMPORT("syscall") int64_t ul_syscall(uint32_t nr, uint32_t n, const struct ul_arg *args);
+ /* 1 if ul_syscall() does call `nr`, else 0. `cmd` is the command for ioctl and fcntl, which are done by command; other calls ignore it. */
++/*
++ * Shared mappings, for a program that has the guest's memory as a second one
++ * ("kwmap" "memory"): `map` returns a mapping's id, `map_pages` writes the
++ * addresses of its pages from the `first` one there to `out` and returns how
++ * many, at most `n`. `map_resize` makes a new one of the same file, for mremap(). `map_end`: 0 give it back, 1 its pages are to be written
++ * to the file, 2 and wait for that. Errors are negative.
++ */
++UL_IMPORT("map") int32_t ul_map(int32_t fd, uint32_t prot, uint32_t flags, uint32_t pages, uint64_t page);
++UL_IMPORT("map_resize") int32_t ul_map_resize(uint32_t id, uint32_t pages);
++UL_IMPORT("map_pages") int32_t ul_map_pages(uint32_t id, uint32_t first, uint32_t n, uint32_t *out);
++UL_IMPORT("map_end") int32_t ul_map_end(uint32_t id, uint32_t how);
+ UL_IMPORT("has_syscall") int32_t ul_has_syscall(uint32_t nr, uint32_t cmd);
+ #define ul_call(nr, ...) \
+ 	ul_syscall(nr, sizeof((struct ul_arg[]){ __VA_ARGS__ }) / sizeof(struct ul_arg), (struct ul_arg[]){ __VA_ARGS__ })
+diff --git a/src/internal/wasm32/wasm.h b/src/internal/wasm32/wasm.h
+index 4f410160..38ac8f9b 100644
+--- a/src/internal/wasm32/wasm.h
++++ b/src/internal/wasm32/wasm.h
+@@ -61,6 +61,12 @@ hidden long __wasm_ids(int, int, int, int, const unsigned *);
+ hidden void __wasm_memory_lock(void);
+ hidden void __wasm_memory_unlock(void);
+ hidden long __wasm_unmap(size_t, size_t);
++/* src/mman/wasm32/shared.c, if the program is linked with -mshared-mmap: addresses from 2 GiB are not of its memory. */
++extern unsigned *__wasm_map_table;
++hidden long __wasm_shared_map(size_t, int, int, int, unsigned long);
++hidden long __wasm_shared_unmap(size_t, size_t);
++hidden long __wasm_shared_sync(size_t, size_t, int);
++hidden long __wasm_shared_resize(size_t, size_t, size_t, int);
+ /* The end of the memory in use. With threads there is more: spare_memory() in clone.c. */
+ hidden size_t __wasm_memory_end(void);
+ #endif
+diff --git a/src/mman/wasm32/shared.c b/src/mman/wasm32/shared.c
+new file mode 100644
+index 00000000..a757ce3b
+--- /dev/null
++++ b/src/mman/wasm32/shared.c
+@@ -0,0 +1,145 @@
++/*
++ * mmap() with MAP_SHARED. Only for a program that is linked with
++ * -mshared-mmap: Binaryen's map-memory then gives it the guest's memory as a
++ * second one, and an address from 2 GiB is in the page there that this table
++ * names. The kernel (kwprog.c) keeps the pages for the program.
++ */
++#define _GNU_SOURCE
++#include <errno.h>
++#include <stdint.h>
++#include <string.h>
++#include <sys/mman.h>
++#include "syscall.h"
++#include "../../internal/wasm32/wasm.h"
++#include "../../internal/wasm32/unkernel-linux.h"
++
++#define BASE 0x80000000u
++/* Less than 2 GiB: an address must not look like an error. */
++#define PAGES (0x7ff00000u >> 12)
++#define MOST 4096
++
++/* The linker exports it, and with that this file is in the program. A word for each page. */
++unsigned *__wasm_map_table;
++/* Behind the table. A mapping that is partly given back stays until all of it is. */
++static struct shared { unsigned at, n, left; int id; } *list;
++static int used;
++
++/* The addresses for the mapping `id`, or what went wrong. */
++static long place(int id, unsigned count)
++{
++	unsigned at = 0, done = 0;
++
++	if (id < 0) return id;
++
++	__wasm_memory_lock();
++	/* The first room that is large enough. */
++	for (int i = 0; i < used; i++)
++		if (list[i].at < at + count && at < list[i].at + list[i].n) {
++			at = list[i].at + list[i].n;
++			i = -1;
++		}
++	if (used == MOST || at + count > PAGES) {
++		__wasm_memory_unlock();
++		ul_map_end(id, 0);
++		return -ENOMEM;
++	}
++	list[used++] = (struct shared){ at, count, count, id };
++	__wasm_memory_unlock();
++
++	while (done < count) {
++		int got = ul_map_pages(id, done, count - done, __wasm_map_table + at + done);
++		if (got <= 0) {
++			/* Any word but 0, so that all are counted. */
++			while (done < count) __wasm_map_table[at + done++] = 1;
++			__wasm_shared_unmap(BASE + at * 4096, count * 4096);
++			return got ? got : -EIO;
++		}
++		done += got;
++	}
++	return BASE + at * 4096;
++}
++
++hidden long __wasm_shared_map(size_t n, int prot, int flags, int fd, unsigned long page)
++{
++	unsigned count = n / 4096 + !!(n % 4096);
++
++	if (!count || flags & MAP_FIXED) return -EINVAL;
++	if (count > PAGES) return -ENOMEM;
++	__wasm_memory_lock();
++	if (!__wasm_map_table) {
++		__wasm_memory_unlock();
++		long t = __syscall(SYS_mmap2, 0, (BASE >> 12) * 4 + MOST * sizeof(*list), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++		if ((unsigned long)t > -4096ul) return t;
++		__wasm_memory_lock();
++		/* shortcut: two threads at once leave one of the two tables unused, 2 MiB of addresses. */
++		if (!__wasm_map_table) {
++			list = (void *)(t + (BASE >> 12) * 4);
++			__wasm_map_table = (void *)t;
++		}
++	}
++	__wasm_memory_unlock();
++
++	return place(ul_map(fd, prot, flags, count, page), count);
++}
++
++hidden long __wasm_shared_unmap(size_t addr, size_t n)
++{
++	unsigned at = (addr - BASE) >> 12, end = at + n / 4096 + !!(n % 4096);
++
++	if (addr % 4096 || !n) return -EINVAL;
++	__wasm_memory_lock();
++	for (int i = used; i--;) {
++		struct shared *s = list + i;
++		unsigned from = at > s->at ? at : s->at, to = end < s->at + s->n ? end : s->at + s->n;
++
++		for (; from < to; from++)
++			if (__wasm_map_table[from]) {
++				__wasm_map_table[from] = 0;
++				s->left--;
++			}
++		if (!s->left) {
++			int id = s->id;
++			*s = list[--used];
++			ul_map_end(id, 0);
++		}
++	}
++	__wasm_memory_unlock();
++	return 0;
++}
++
++hidden long __wasm_shared_sync(size_t addr, size_t n, int flags)
++{
++	unsigned at = (addr - BASE) >> 12, end = at + n / 4096 + !!(n % 4096);
++	long r = 0;
++
++	if (addr % 4096) return -EINVAL;
++	__wasm_memory_lock();
++	for (int i = 0; i < used && !r; i++)
++		if (list[i].at < end && at < list[i].at + list[i].n) r = ul_map_end(list[i].id, flags & MS_SYNC ? 2 : 1);
++	__wasm_memory_unlock();
++	return r;
++}
++
++hidden long __wasm_shared_resize(size_t addr, size_t old, size_t n, int flags)
++{
++	unsigned at = (addr - BASE) >> 12, count = n / 4096 + !!(n % 4096), had = old / 4096 + !!(old % 4096);
++	int id = 0;
++	long r;
++
++	if (addr % 4096 || !count || flags & MREMAP_FIXED) return -EINVAL;
++	if (count == had) return addr;
++	if (count < had) {
++		r = __wasm_shared_unmap(addr + count * 4096, (had - count) * 4096);
++		return r ? r : addr;
++	}
++	/* shortcut: always moves, and only a whole mapping from its start grows. */
++	if (!(flags & MREMAP_MAYMOVE)) return -ENOMEM;
++	__wasm_memory_lock();
++	for (int i = 0; i < used; i++)
++		if (list[i].at == at) id = list[i].id;
++	__wasm_memory_unlock();
++	if (!id) return -EFAULT;
++	r = place(ul_map_resize(id, count), count);
++	if ((unsigned long)r <= -4096ul) __wasm_shared_unmap(addr, old);
++	return r;
++}
