@@ -14,6 +14,7 @@ cxx=
 triple=${0##*/}
 triple=${triple%-clang*}
 symver='' info='' input=''
+map= casts= nofork= loads=()
 mode=link gnu='-Dlinux -Dunix' out=a.out prev='' sysroot='' args=() objects=()
 for a; do
 	case $a in
@@ -34,6 +35,15 @@ for a; do
 	-fPIC | -fpic | -fPIE | -fpie | -pie | -no-pie | -static | -static-pie) continue ;;
 	# The compiler has them built in.
 	-latomic) continue ;;
+	# mmap() with MAP_SHARED, for this program: each access to memory costs a check then (Binaryen's map-memory).
+	-mshared-mmap) map=--map-memory; continue ;;
+	# A library that this program, or a program with this library, loads by its name, with dlopen().
+	-mdlopen=*) loads+=("${a#*=}"); continue ;;
+	# Calls by a pointer of another type than the function has, as GObject does them: C leaves it open, WebAssembly
+	# stops the program. With this they work, and cost more. For a library: all programs with it.
+	-mcall-casts) casts=--fpcast-emu; continue ;;
+	# Without fork() and longjmp(), for a program in which too much would have to be prepared for them.
+	-mno-fork) nofork=1; continue ;;
 	-pthread | -rdynamic | -Wl,-E | -Wl,--export-dynamic | -Wl,-z,* | -Wl,-O* | -Wl,-rpath* | -Wl,-soname* | -Wl,-h,* | \
 	-Wl,--as-needed | -Wl,--no-as-needed | -Wl,--hash-style* | -Wl,--build-id* | -Wl,--version-script* | -Wl,-Map* | \
 	-Wl,-B* | -Wl,--enable-new-dtags | -Wl,--no-undefined | -Wl,--no-copy-dt-needed-entries | -Wl,--start-group | \
@@ -53,9 +63,11 @@ if [ -n "$info" ] && [ -z "$input" ]; then
 fi
 
 # __builtin_return_address(): nor can a program ask for it.
+# -fvisibility: clang's default for this target is hidden, and what dlsym() finds is what a library exports.
 [ -z "$cxx" ] || cxx="$cxx -stdlib++-isystem $sysroot/usr/include/c++/v1"
 # -Wno-error=: size_t is an unsigned long here, not an unsigned int as on other architectures of 32 bits.
 cmd=("$native/$clang" --target=wasm32-unknown-unknown --sysroot="$sysroot" -mbulk-memory -matomics -Qunused-arguments
+	-fvisibility=default
 	-Wno-error=incompatible-pointer-types
 	-D__linux__ -D__unix__ -D__linux -D__unix -D__gnu_linux__ -D__builtin_return_address\(n\)=\(\(void*\)0\) $gnu $cxx $symver
 	-idirafter "$sysroot/usr/include")
@@ -88,7 +100,8 @@ archive)
 		objects+=("$o")
 	done
 	# What ELF has as DT_NEEDED: the libraries that a program with this one needs too. See add().
-	needed=
+	needed="${cxx:+ -lc++ -lc++abi -lunwind}${casts:+ -mcall-casts}${map:+ -mshared-mmap}"
+	for a in "${loads[@]}"; do needed="$needed -mdlopen=$a"; done
 	for a in "${args[@]}"; do
 		case $a in
 		-lc | -lm | -ldl | -lrt | -lpthread) ;;
@@ -99,13 +112,40 @@ archive)
 	if [ -n "$needed" ]; then
 		printf '.section .custom_section.needed,"",@\n.ascii "WASM-NEEDED:%s;"\n' "$needed" > "$t/needed.s"
 		"$native/clang" --target=wasm32-unknown-unknown -c "$t/needed.s" -o "$t/needed.o" || exit 1
-		objects+=("$t/needed.o")
 	fi
 	# One without anything.
-	[ ${#objects[@]} -gt 0 ] || { "$native/llvm-ar" rc "$out"; exit; }
-	{ echo "CREATE $out"
-	for o in "${objects[@]}"; do case $o in *.a) echo "ADDLIB $o" ;; *) echo "ADDMOD $o" ;; esac; done
-	echo SAVE; echo END; } | "$native/llvm-ar" -M
+	rm -f "$out"
+	[ ${#objects[@]} -gt 0 ] || { "$native/llvm-ar" rc "$out" ${needed:+"$t/needed.o"}; exit; }
+	# One object of it all, so that what is hidden in it stays there. Libraries that it needs are not part of it.
+	whole=() rest=()
+	for o in "${objects[@]}"; do case $o in "$t"/*) rest+=("$o") ;; esac; done
+	prev=
+	for a in "${args[@]}"; do
+		case $a in
+		-Wl,--whole-archive* | -Wl,--no-whole-archive*) IFS=, read -r -a o <<< "${a#-Wl,}"; whole+=("${o[@]}") ;;
+		*.o | *.lo | *.a) [ "$prev" = -o ] || whole+=("$a") ;;
+		esac
+		prev=$a
+	done
+	merge=("$native/wasm-ld" -r -o "$t/library.o") localize=(env -u LD_LIBRARY_PATH python3 "$bin/wasm-localize.py") after=
+	if ! "${merge[@]}" "${whole[@]}" "${rest[@]}" 2> "$t/err"; then
+		grep -q 'R_WASM_MEMORY_ADDR_TLS_SLEB cannot be used against an undefined symbol' "$t/err" || { cat "$t/err" >&2; exit 1; }
+		n=0 after=--after
+		for a in "${whole[@]}" "${rest[@]}"; do
+			case $a in
+			--*) ;;
+			*)	o=$t/$((++n))-${a##*/}
+				# A thin archive has only the names of its files.
+				[ "$(head -c 7 "$a")" != '!<thin>' ] || { "$native/llvm-ar" qcL "$o" "$a" || exit 1; a=$o; }
+				"${localize[@]}" --before "$a" "$o" || exit 1
+				a=$o ;;
+			esac
+			merge+=("$a")
+		done
+		"${merge[@]}" || exit 1
+	fi
+	"${localize[@]}" "$t/library.o" $after || exit 1
+	"$native/llvm-ar" rc "$out" "$t/library.o" ${needed:+"$t/needed.o"}
 	exit ;;
 esac
 
@@ -140,6 +180,7 @@ add() {
 		for n in $(grep -aso 'WASM-NEEDED:[^;]*;' "$f" | sed 's/^WASM-NEEDED://; s/;$//'); do
 			case $seen in *" $n "*) continue ;; esac
 			seen="$seen$n "
+			case $n in -mdlopen=*) loads+=("${n#*=}"); continue ;; -mcall-casts) casts=--fpcast-emu; continue ;; -mshared-mmap) map=--map-memory; continue ;; esac
 			for d in "${dirs[@]}"; do
 				[ ! -e "$d/lib${n#-l}.so" ] || { add "$d/lib${n#-l}.so"; break; }
 				[ ! -e "$d/lib${n#-l}.a" ] || { add "$d/lib${n#-l}.a"; break; }
@@ -160,24 +201,43 @@ cxxlibs=
 [ -z "$cxx" ] || [ ! -e "$lib/libc++abi.a" ] || cxxlibs="-lc++ -lc++abi -lunwind"
 # -Bdynamic: finds libNAME.so, which is a static library here.
 # --allow-multiple-definition: a program may define what a shared library has too, and wins.
+# --export-memory: with two memories Asyncify takes the one of that name.
 # --shared-memory: of the program's threads, each an instance of it. It has to be the host's then, with a most.
 # --table-base: the address of a function must not be 1 or 2, which are SIG_IGN and SIG_HOLD.
 link() {
 	"${cmd[@]}" -Wl,-Bdynamic "$@" "${args[@]}" -g -nostdlib --no-wasm-opt --ld-path="$native/wasm-ld" \
 		-L"$lib" $cxxlibs -lc $builtins -Wl,--entry,_start -Wl,-z,stack-size=1048576,--table-base=16,--allow-multiple-definition \
-		-Wl,--shared-memory,--import-memory,--max-memory=4294967296
+		-Wl,--shared-memory,--import-memory,--max-memory=4294967296 ${map:+-Wl,--export=__wasm_map_table,--export-memory=memory}
 }
 t=$(mktemp -d) || exit 1
 trap 'rm -rf "$t"' EXIT
 # musl's start calls __main_argc_argv(), clang's name for a main() with arguments. For a main(void)
 # libc has one, which must come before that of a program's own library with examples or tests.
 first=()
+[ -z "$nofork" ] || first+=("$lib/nofork.o")
+# What dlopen() finds: a table of the symbols of these libraries, which has them linked in.
+if [ ${#loads[@]} -gt 0 ]; then
+	tables=() i=0
+	# They can have more of their own.
+	while [ $i -lt ${#loads[@]} ]; do
+		n=${loads[i++]}
+		for d in "${dirs[@]}"; do [ ! -e "$d/$n" ] || { tables+=("${n##*/}=$d/$n"); add "$d/$n"; continue 2; }; done
+		# Not there yet when this very library is built. dlopen() says so if it is still missing then.
+		echo "warning: -mdlopen=$n: not found" >&2
+	done
+	if [ ${#tables[@]} -gt 0 ]; then
+		args+=("${expanded[@]:${#args[@]}}")
+		env -u LD_LIBRARY_PATH python3 "$bin/wasm-dlopen-table.py" "${tables[@]}" > "$t/dl.s" || exit 1
+		"$native/clang" --target=wasm32-unknown-unknown -mexception-handling -c "$t/dl.s" -o "$t/dl.o" || exit 1
+		first+=("$t/dl.o")
+	fi
+fi
 o=()
 for a in "${objects[@]}"; do case $a in *.o) o+=("$a") ;; esac; done
 if [ ${#o[@]} -gt 0 ]; then
 	case " $("$native/llvm-nm" --defined-only --just-symbol-name "${o[@]}" 2>/dev/null | tr '\n' ' ')" in
 	*" __main_argc_argv "*) ;;
-	*" main "*) "$native/llvm-ar" p "$lib/libc.a" __main_argc_argv.o > "$t/main.o" && first=("$t/main.o") ;;
+	*" main "*) "$native/llvm-ar" p "$lib/libc.a" __main_argc_argv.o > "$t/main.o" && first+=("$t/main.o") ;;
 	esac
 fi
 link "${first[@]}" 2> "$t/err"; r=$?
@@ -193,7 +253,15 @@ case ${out##*/} in conftest* | a.out | cmTC_* | sanitycheck*) exit 0 ;; esac
 features="--enable-threads --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int
 	--enable-multivalue --enable-reference-types --enable-exception-handling"
 set -e
-"$native/wasm-opt" -q "$out" $features --strip-dwarf -g -o "$t/in"
+first="$native/wasm-opt -q $out $features --strip-dwarf -g -o $t/in"
+# wasm-ld can write a wrong number of names, which Binaryen does not read.
+names() { env -u LD_LIBRARY_PATH python3 "$bin/wasm-localize.py" --names "$out"; }
+# Each such call passes that many arguments, so no more than there are: libffi has 24.
+if [ -n "$casts" ]; then
+	($first $casts) 2> /dev/null || { names; $first $casts --pass-arg=max-func-params@32; }
+else
+	$first 2> /dev/null || { names; $first; }
+fi
 "$native/wasm-opt" -q "$t/in" $features -S -o "$t/wat"
 # A recipe's LD_LIBRARY_PATH may name another libpython than the host's python3 needs.
 env -u LD_LIBRARY_PATH python3 "$bin/wasm-asyncify-list.py" < "$t/wat" > "$t/list"
@@ -202,5 +270,6 @@ env -u LD_LIBRARY_PATH python3 "$bin/wasm-asyncify-list.py" < "$t/wat" > "$t/lis
 [ -s "$t/list" ] || ! grep -q '(import "asyncify"' "$t/wat" || echo none > "$t/list"
 asyncify=
 [ ! -s "$t/list" ] || asyncify="--asyncify --pass-arg=asyncify-onlylist@@$t/list"
-"$native/wasm-opt" -q "$t/in" $features $asyncify -O2 --strip-debug -o "$out"
+"$native/wasm-opt" -q "$t/in" $features $map $asyncify -O2 --strip-debug -o "$out"
+env -u LD_LIBRARY_PATH python3 "$bin/wasm-fresh-memory.py" "$out"
 chmod +x "$out"

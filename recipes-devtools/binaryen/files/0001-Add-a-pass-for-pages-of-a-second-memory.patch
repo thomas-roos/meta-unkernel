@@ -1,0 +1,474 @@
+Add a pass for pages of a second memory: map-memory
+
+A WebAssembly program has one memory of its own, so no two programs can have the same
+page, as mmap() with MAP_SHARED gives it to them. With this pass an address from 2 GiB is
+in a page of a second memory, by a table that the program keeps. That costs a comparison
+for each access: Python is 1.2 to 1.6 times slower, so it is for programs that need it.
+What is reached by the stack pointer is left as it is.
+
+Upstream-Status: Pending
+---
+--- a/src/passes/CMakeLists.txt
++++ b/src/passes/CMakeLists.txt
+@@ -134,6 +134,7 @@
+   TypeRefining.cpp
+   TypeMerging.cpp
+   TypeSSA.cpp
++  MapMemory.cpp
+   SafeHeap.cpp
+   SeparateDataSegments.cpp
+   SimplifyGlobals.cpp
+--- a/src/passes/pass.cpp
++++ b/src/passes/pass.cpp
+@@ -491,6 +491,9 @@
+   registerPass("roundtrip",
+                "write the module to binary, then read it",
+                createRoundTripPass);
++  registerPass("map-memory",
++               "addresses from 2 GiB are pages of a second memory, for mmap()",
++               createMapMemoryPass);
+   registerPass("safe-heap",
+                "instrument loads and stores to check for invalid behavior",
+                createSafeHeapPass);
+--- a/src/passes/passes.h
++++ b/src/passes/passes.h
+@@ -164,6 +164,7 @@
+ Pass* createRedundantSetEliminationPass();
+ Pass* createRoundTripPass();
+ Pass* createSafeHeapPass();
++Pass* createMapMemoryPass();
+ Pass* createSetGlobalsPass();
+ Pass* createSeparateDataSegmentsPass();
+ Pass* createSignaturePruningPass();
+--- /dev/null
++++ b/src/passes/MapMemory.cpp
+@@ -0,0 +1,429 @@
++/*
++ * Copyright 2026 WebAssembly Community Group participants
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++//
++// Gives a program with one 32-bit memory pages of a second one, the import
++// "kwmap" "memory", at the addresses from 2 GiB: what mmap() with MAP_SHARED
++// needs. The program exports the address of a variable as __wasm_map_table; it
++// points to a table with a word for each page of 4 KiB: where the page is in
++// the second memory, or 0. Without that export nothing is done.
++//
++// An access looks at the sign of its address. The program itself must not use
++// more than 2 GiB of its own memory.
++//
++
++#include <map>
++
++#include "ir/literal-utils.h"
++#include "ir/module-utils.h"
++#include "parser/wat-parser.h"
++#include "pass.h"
++#include "wasm-builder.h"
++#include "wasm.h"
++
++namespace wasm {
++
++namespace {
++
++const Name MAPPED("kwmap_memory"), AT("kwmap_at"), GET("kwmap_get"),
++  PUT("kwmap_put"), COPY("kwmap_copy"), FILL("kwmap_fill");
++
++// @M: the program's memory, @T: the address of its variable.
++const char* HELPERS = R"((module
++ (memory $@M 1 65536 shared)
++ (memory $kwmap_memory 0 65536 shared)
++ (func $kwmap_at (param $p i32) (result i32)
++  (local $t i32)
++  (if (i32.eqz (local.tee $t (i32.load $@M (i32.const @T)))) (then (unreachable)))
++  (if (i32.eqz (local.tee $t (i32.load $@M (i32.add (local.get $t)
++    (i32.and (i32.shr_u (local.get $p) (i32.const 10)) (i32.const 0x1ffffc))))))
++   (then (unreachable)))
++  (i32.or (local.get $t) (i32.and (local.get $p) (i32.const 4095))))
++ (func $kwmap_get (param $p i32) (param $n i32) (result i64)
++  (local $v i64)
++  (loop $next
++   (local.set $n (i32.sub (local.get $n) (i32.const 1)))
++   (local.set $v (i64.or (i64.shl (local.get $v) (i64.const 8))
++    (i64.load8_u $kwmap_memory (call $kwmap_at (i32.add (local.get $p) (local.get $n))))))
++   (br_if $next (local.get $n)))
++  (local.get $v))
++ (func $kwmap_put (param $p i32) (param $n i32) (param $v i64)
++  (loop $next
++   (i64.store8 $kwmap_memory (call $kwmap_at (local.get $p)) (local.get $v))
++   (local.set $p (i32.add (local.get $p) (i32.const 1)))
++   (local.set $v (i64.shr_u (local.get $v) (i64.const 8)))
++   (br_if $next (local.tee $n (i32.sub (local.get $n) (i32.const 1))))))
++ (func $kwmap_copy (param $d i32) (param $s i32) (param $n i32)
++  (local $c i32) (local $r i32) (local $back i32) (local $dp i32) (local $sp i32)
++  (if (i32.ge_s (i32.or (local.get $d) (local.get $s)) (i32.const 0))
++   (then (memory.copy $@M $@M (local.get $d) (local.get $s) (local.get $n)) (return)))
++  ;; From the end if the destination begins inside of the source.
++  (local.set $back (i32.lt_u (i32.sub (local.get $d) (local.get $s)) (local.get $n)))
++  (block $done (loop $next
++   (br_if $done (i32.eqz (local.get $n)))
++   (local.set $dp (if (result i32) (local.get $back) (then (i32.add (local.get $d) (local.get $n))) (else (local.get $d))))
++   (local.set $sp (if (result i32) (local.get $back) (then (i32.add (local.get $s) (local.get $n))) (else (local.get $s))))
++   ;; What is left of both pages, and of the whole.
++   (local.set $c (if (result i32) (local.get $back)
++    (then (i32.add (i32.and (i32.sub (local.get $dp) (i32.const 1)) (i32.const 4095)) (i32.const 1)))
++    (else (i32.sub (i32.const 4096) (i32.and (local.get $dp) (i32.const 4095))))))
++   (local.set $r (if (result i32) (local.get $back)
++    (then (i32.add (i32.and (i32.sub (local.get $sp) (i32.const 1)) (i32.const 4095)) (i32.const 1)))
++    (else (i32.sub (i32.const 4096) (i32.and (local.get $sp) (i32.const 4095))))))
++   (local.set $c (select (local.get $c) (local.get $r) (i32.lt_u (local.get $c) (local.get $r))))
++   (local.set $c (select (local.get $c) (local.get $n) (i32.lt_u (local.get $c) (local.get $n))))
++   (if (local.get $back) (then
++    (local.set $dp (i32.sub (local.get $dp) (local.get $c)))
++    (local.set $sp (i32.sub (local.get $sp) (local.get $c)))))
++   (if (i32.lt_s (local.get $dp) (i32.const 0))
++    (then (if (i32.lt_s (local.get $sp) (i32.const 0))
++     (then (memory.copy $kwmap_memory $kwmap_memory (call $kwmap_at (local.get $dp)) (call $kwmap_at (local.get $sp)) (local.get $c)))
++     (else (memory.copy $kwmap_memory $@M (call $kwmap_at (local.get $dp)) (local.get $sp) (local.get $c)))))
++    (else (if (i32.lt_s (local.get $sp) (i32.const 0))
++     (then (memory.copy $@M $kwmap_memory (local.get $dp) (call $kwmap_at (local.get $sp)) (local.get $c)))
++     (else (memory.copy $@M $@M (local.get $dp) (local.get $sp) (local.get $c))))))
++   (local.set $n (i32.sub (local.get $n) (local.get $c)))
++   (if (i32.eqz (local.get $back)) (then
++    (local.set $d (i32.add (local.get $d) (local.get $c)))
++    (local.set $s (i32.add (local.get $s) (local.get $c)))))
++   (br $next))))
++ (func $kwmap_fill (param $d i32) (param $v i32) (param $n i32)
++  (local $c i32)
++  (if (i32.ge_s (local.get $d) (i32.const 0))
++   (then (memory.fill $@M (local.get $d) (local.get $v) (local.get $n)) (return)))
++  (block $done (loop $next
++   (br_if $done (i32.eqz (local.get $n)))
++   (local.set $c (i32.sub (i32.const 4096) (i32.and (local.get $d) (i32.const 4095))))
++   (local.set $c (select (local.get $c) (local.get $n) (i32.lt_u (local.get $c) (local.get $n))))
++   (memory.fill $kwmap_memory (call $kwmap_at (local.get $d)) (local.get $v) (local.get $c))
++   (local.set $d (i32.add (local.get $d) (local.get $c)))
++   (local.set $n (i32.sub (local.get $n) (local.get $c)))
++   (br $next))))
++))";
++
++struct Mapper : public WalkerPass<PostWalker<Mapper>> {
++  Name own, stackPointer;
++  // Locals of this function that only ever hold an address in the stack.
++  std::vector<bool> inStack;
++  std::map<std::string, Name> slow;
++
++  bool addsEffects() override { return true; }
++
++  // The stack pointer, plus or minus a constant.
++  bool isStack(Expression* e) {
++    if (auto* get = e->dynCast<GlobalGet>()) {
++      return get->name == stackPointer;
++    }
++    if (auto* get = e->dynCast<LocalGet>()) {
++      return inStack[get->index];
++    }
++    if (auto* set = e->dynCast<LocalSet>()) {
++      return set->isTee() && isStack(set->value);
++    }
++    if (auto* b = e->dynCast<Binary>()) {
++      return (b->op == AddInt32 || b->op == SubInt32) && isStack(b->left) &&
++             b->right->is<Const>();
++    }
++    return false;
++  }
++
++  void doWalkFunction(Function* func) {
++    struct Sets : public PostWalker<Sets> {
++      std::vector<LocalSet*> list;
++      void visitLocalSet(LocalSet* curr) { list.push_back(curr); }
++    } sets;
++    sets.walk(func->body);
++    inStack.assign(func->getNumLocals(), false);
++    for (auto* set : sets.list) {
++      if (!func->isParam(set->index)) {
++        inStack[set->index] = true;
++      }
++    }
++    // Until no local is one because of another that is none.
++    for (bool changed = true; changed;) {
++      changed = false;
++      for (auto* set : sets.list) {
++        if (inStack[set->index] && !isStack(set->value)) {
++          inStack[set->index] = false;
++          changed = true;
++        }
++      }
++    }
++    Super::doWalkFunction(func);
++  }
++
++  // A function that makes this access in the second memory: of the address, and
++  // of the other operands.
++  template<typename T>
++  Name slowFor(T* curr, std::vector<Expression**> operands, std::string key) {
++    auto& name = slow[key];
++    if (name.is()) {
++      return name;
++    }
++    auto& wasm = *getModule();
++    Builder builder(wasm);
++    name = Name("kwmap_" + key);
++    std::vector<Type> params{Type::i32};
++    for (auto** operand : operands) {
++      params.push_back((*operand)->type);
++    }
++    // A copy of the node with this function's parameters for its operands.
++    auto* node = wasm.allocator.alloc<T>();
++    auto id = node->_id;
++    *node = *curr;
++    node->_id = id;
++    node->memory = MAPPED;
++    node->offset = 0;
++    node->ptr =
++      builder.makeCall(AT, {builder.makeLocalGet(0, Type::i32)}, Type::i32);
++    for (Index i = 0; i < operands.size(); i++) {
++      auto** to = reinterpret_cast<Expression**>(
++        reinterpret_cast<char*>(node) +
++        (reinterpret_cast<char*>(operands[i]) - reinterpret_cast<char*>(curr)));
++      *to = builder.makeLocalGet(i + 1, params[i + 1]);
++    }
++    Expression* body = node;
++    if constexpr (std::is_same_v<T, Load> || std::is_same_v<T, Store>) {
++      if (curr->bytes > 1 && !curr->isAtomic()) {
++        body = builder.makeIf(
++          builder.makeBinary(
++            GtUInt32,
++            builder.makeBinary(AndInt32,
++                               builder.makeLocalGet(0, Type::i32),
++                               builder.makeConst(int32_t(4095))),
++            builder.makeConst(int32_t(4096 - curr->bytes))),
++          twoPages(node, builder),
++          node);
++      }
++    }
++    wasm.addFunction(builder.makeFunction(
++      name, Signature(Type(params), curr->type), {}, body));
++    return name;
++  }
++  Expression* twoPages(Load* load, Builder& builder) {
++    Expression* v =
++      builder.makeCall(GET,
++                       {builder.makeLocalGet(0, Type::i32),
++                        builder.makeConst(int32_t(load->bytes))},
++                       Type::i64);
++    auto extend = [&](UnaryOp op8, UnaryOp op16, UnaryOp op32) {
++      if (load->signed_ && load->bytes < load->type.getByteSize()) {
++        v = builder.makeUnary(
++          load->bytes == 1 ? op8 : load->bytes == 2 ? op16 : op32, v);
++      }
++    };
++    switch (load->type.getBasic()) {
++      case Type::i64:
++        extend(ExtendS8Int64, ExtendS16Int64, ExtendS32Int64);
++        return v;
++      case Type::f64:
++        return builder.makeUnary(ReinterpretInt64, v);
++      case Type::i32:
++        v = builder.makeUnary(WrapInt64, v);
++        extend(ExtendS8Int32, ExtendS16Int32, ExtendS16Int32);
++        return v;
++      case Type::f32:
++        return builder.makeUnary(ReinterpretInt32,
++                                 builder.makeUnary(WrapInt64, v));
++      default:
++        Fatal() << "map-memory: a load of a type that it does not know";
++    }
++  }
++  Expression* twoPages(Store* store, Builder& builder) {
++    Expression* v = builder.makeLocalGet(1, store->valueType);
++    switch (store->valueType.getBasic()) {
++      case Type::i64:
++        break;
++      case Type::f64:
++        v = builder.makeUnary(ReinterpretFloat64, v);
++        break;
++      case Type::f32:
++        v = builder.makeUnary(ReinterpretFloat32, v);
++        [[fallthrough]];
++      case Type::i32:
++        v = builder.makeUnary(ExtendUInt32, v);
++        break;
++      default:
++        Fatal() << "map-memory: a store of a type that it does not know";
++    }
++    return builder.makeCall(PUT,
++                            {builder.makeLocalGet(0, Type::i32),
++                             builder.makeConst(int32_t(store->bytes)),
++                             v},
++                            Type::none);
++  }
++
++  // if (address < 0) slow(address + offset, ...) else the access as it was.
++  // The operands are evaluated once, before, in their order.
++  template<typename T>
++  void map(T* curr, std::vector<Expression**> operands, std::string key) {
++    if (curr->type == Type::unreachable || curr->memory != own ||
++        curr->ptr->template is<Const>() || isStack(curr->ptr)) {
++      return;
++    }
++    Builder builder(*getModule());
++    auto target = slowFor(curr, operands, key);
++    std::vector<Expression*> list, args;
++    auto* func = getFunction();
++    Index ptr = builder.addVar(func, Type::i32);
++    inStack.push_back(false);
++    list.push_back(builder.makeLocalSet(ptr, curr->ptr));
++    curr->ptr = builder.makeLocalGet(ptr, Type::i32);
++    args.push_back(
++      curr->offset ? builder.makeBinary(AddInt32,
++                                        builder.makeLocalGet(ptr, Type::i32),
++                                        builder.makeConst(
++                                          int32_t(uint32_t(curr->offset))))
++                   : (Expression*)builder.makeLocalGet(ptr, Type::i32));
++    for (auto** operand : operands) {
++      auto type = (*operand)->type;
++      Index local = builder.addVar(func, type);
++      inStack.push_back(false);
++      list.push_back(builder.makeLocalSet(local, *operand));
++      *operand = builder.makeLocalGet(local, type);
++      args.push_back(builder.makeLocalGet(local, type));
++    }
++    auto* access = builder.makeIf(
++      builder.makeBinary(LtSInt32,
++                         builder.makeLocalGet(ptr, Type::i32),
++                         builder.makeConst(int32_t(0))),
++      builder.makeCall(target, args, curr->type),
++      curr);
++    list.push_back(access);
++    replaceCurrent(builder.makeBlock(list, curr->type));
++  }
++
++  static std::string order(MemoryOrder o) {
++    return o == MemoryOrder::Unordered ? "" : "_a" + std::to_string(int(o));
++  }
++  void visitLoad(Load* curr) {
++    map(curr,
++        {},
++        "load_" + curr->type.toString() + "_" + std::to_string(curr->bytes) +
++          (curr->signed_ ? "s" : "u") + order(curr->order));
++  }
++  void visitStore(Store* curr) {
++    map(curr,
++        {&curr->value},
++        "store_" + curr->valueType.toString() + "_" +
++          std::to_string(curr->bytes) + order(curr->order));
++  }
++  void visitAtomicRMW(AtomicRMW* curr) {
++    map(curr,
++        {&curr->value},
++        "rmw" + std::to_string(int(curr->op)) + "_" + curr->type.toString() +
++          "_" + std::to_string(curr->bytes) + order(curr->order));
++  }
++  void visitAtomicCmpxchg(AtomicCmpxchg* curr) {
++    map(curr,
++        {&curr->expected, &curr->replacement},
++        "cmpxchg_" + curr->type.toString() + "_" + std::to_string(curr->bytes) +
++          order(curr->order));
++  }
++  void visitAtomicWait(AtomicWait* curr) {
++    map(curr,
++        {&curr->expected, &curr->timeout},
++        "wait_" + curr->expectedType.toString());
++  }
++  void visitAtomicNotify(AtomicNotify* curr) {
++    map(curr, {&curr->notifyCount}, "notify");
++  }
++  void visitMemoryCopy(MemoryCopy* curr) {
++    if (curr->type != Type::unreachable && curr->destMemory == own &&
++        curr->sourceMemory == own) {
++      replaceCurrent(Builder(*getModule())
++                       .makeCall(COPY,
++                                 {curr->dest, curr->source, curr->size},
++                                 Type::none));
++    }
++  }
++  void visitMemoryFill(MemoryFill* curr) {
++    if (curr->type != Type::unreachable && curr->memory == own &&
++        !isStack(curr->dest)) {
++      replaceCurrent(
++        Builder(*getModule())
++          .makeCall(FILL, {curr->dest, curr->value, curr->size}, Type::none));
++    }
++  }
++
++  void visitSIMDLoad(SIMDLoad* curr) { noSIMD(); }
++  void visitSIMDLoadStoreLane(SIMDLoadStoreLane* curr) { noSIMD(); }
++  void noSIMD() { Fatal() << "map-memory: no SIMD yet"; }
++
++  void run(Module* wasm) override {
++    auto* table = wasm->getExportOrNull("__wasm_map_table");
++    if (!table || table->kind != ExternalKind::Global) {
++      return;
++    }
++    auto* at = wasm->getGlobal(*table->getInternalName());
++    if (at->imported() || !at->init->is<Const>() || wasm->memories.size() != 1) {
++      Fatal() << "map-memory: not a program with one memory and a fixed "
++                 "__wasm_map_table";
++    }
++    own = wasm->memories[0]->name;
++    for (auto& global : wasm->globals) {
++      if (global->name == Name("__stack_pointer")) {
++        stackPointer = global->name;
++      }
++    }
++
++    std::string text = HELPERS;
++    auto fill = [&](std::string what, std::string with) {
++      for (size_t i; (i = text.find(what)) != std::string::npos;) {
++        text.replace(i, what.size(), with);
++      }
++    };
++    fill("@M", own.toString());
++    fill("@T",
++         std::to_string(at->init->cast<Const>()->value.geti32()));
++    Module helpers;
++    helpers.features = FeatureSet::All;
++    auto parsed = WATParser::parseModule(helpers, text);
++    if (auto* err = parsed.getErr()) {
++      Fatal() << "map-memory: " << err->msg;
++    }
++
++    wasm->removeExport("__wasm_map_table");
++    setModule(wasm);
++    std::vector<Function*> functions;
++    for (auto& func : wasm->functions) {
++      if (!func->imported()) {
++        functions.push_back(func.get());
++      }
++    }
++    for (auto* func : functions) {
++      walkFunctionInModule(func, wasm);
++    }
++
++    auto memory = Builder::makeMemory(MAPPED);
++    memory->module = "kwmap";
++    memory->base = "memory";
++    memory->initial = 0;
++    memory->max = 65536;
++    memory->shared = true;
++    wasm->addMemory(std::move(memory));
++    wasm->features.enable(FeatureSet::MultiMemory);
++    for (auto& func : helpers.functions) {
++      ModuleUtils::copyFunction(func.get(), *wasm);
++    }
++  }
++};
++
++} // anonymous namespace
++
++Pass* createMapMemoryPass() { return new Mapper(); }
++
++} // namespace wasm
