@@ -1,0 +1,148 @@
+Pass the value and not the object to functions with variable arguments
+
+DrawTexture() reads a colour and a render style as an int, but got a PalEntry and an
+FRenderStyle. Most ABIs pass such a small union like its value, others, as WebAssembly's, by
+its address: the images of the status bar had a random colour and were missing.
+
+Found with -Wclass-varargs.
+
+Upstream-Status: Pending
+---
+--- a/src/common/statusbar/base_sbar.cpp
++++ b/src/common/statusbar/base_sbar.cpp
+@@ -600,7 +600,7 @@
+ 		DTA_ClipTop, 0,
+ 		DTA_ClipBottom, twod->GetHeight(),
+ 		DTA_ClipRight, clipwidth < 0? twod->GetWidth() : int(x + boxwidth * clipwidth),
+-		DTA_Color, color,
++		DTA_Color, color.d,
+ 		DTA_TranslationIndex, translation? translation : (flags & DI_TRANSLATABLE) ? GetTranslation().index() : 0,
+ 		DTA_ColorOverlay, (flags & DI_DIM) ? MAKEARGB(170, 0, 0, 0) : 0,
+ 		DTA_Alpha, Alpha,
+@@ -683,7 +683,7 @@
+ 	DrawTexture(twod, tex, x, y,
+ 		DTA_ScaleX, scaleX,
+ 		DTA_ScaleY, scaleY,
+-		DTA_Color, color,
++		DTA_Color, color.d,
+ 		DTA_CenterOffsetRel, !!(flags & DI_ITEM_RELCENTER),
+ 		DTA_Rotate, angle,
+ 		DTA_TranslationIndex, translation ? translation : (flags & DI_TRANSLATABLE) ? GetTranslation().index() : 0,
+--- a/src/common/startscreen/startscreen.cpp
++++ b/src/common/startscreen/startscreen.cpp
+@@ -677,7 +677,7 @@
+ 		twod->Begin(screen->GetWidth(), screen->GetHeight());
+ 
+ 		// At this point the shader for untextured rendering has not been loaded yet, so we got to clear the screen by rendering a texture with black color.
+-		DrawTexture(twod, StartupTexture, 0, 0, DTA_VirtualWidthF, StartupTexture->GetDisplayWidth(), DTA_VirtualHeightF, StartupTexture->GetDisplayHeight(), DTA_KeepRatio, true, DTA_Color, PalEntry(255,0,0,0), TAG_END);
++		DrawTexture(twod, StartupTexture, 0, 0, DTA_VirtualWidthF, StartupTexture->GetDisplayWidth(), DTA_VirtualHeightF, StartupTexture->GetDisplayHeight(), DTA_KeepRatio, true, DTA_Color, PalEntry(255,0,0,0).d, TAG_END);
+ 
+ 		if (HeaderTexture)
+ 		{
+--- a/src/g_statusbar/hudmessages.cpp
++++ b/src/g_statusbar/hudmessages.cpp
+@@ -482,7 +482,7 @@
+ 			DTA_VirtualWidth, twod->GetWidth() / scale,
+ 			DTA_VirtualHeight, twod->GetHeight() / scale,
+ 			DTA_Alpha, Alpha,
+-			DTA_RenderStyle, Style,
++			DTA_RenderStyle, Style.AsDWORD,
+ 			DTA_KeepRatio, true,
+ 			TAG_DONE);
+ 	}
+@@ -496,7 +496,7 @@
+ 			DTA_ClipTop, ClipTop,
+ 			DTA_ClipBottom, ClipBot,
+ 			DTA_Alpha, Alpha,
+-			DTA_RenderStyle, Style,
++			DTA_RenderStyle, Style.AsDWORD,
+ 			TAG_DONE);
+ 	}
+ }
+@@ -575,7 +575,7 @@
+ 				DTA_VirtualWidth, twod->GetWidth() / scale,
+ 				DTA_VirtualHeight, twod->GetHeight() / scale,
+ 				DTA_Alpha, trans,
+-				DTA_RenderStyle, Style,
++				DTA_RenderStyle, Style.AsDWORD,
+ 				DTA_KeepRatio, true,
+ 				TAG_DONE);
+ 		}
+@@ -589,7 +589,7 @@
+ 				DTA_ClipTop, ClipTop,
+ 				DTA_ClipBottom, ClipBot,
+ 				DTA_Alpha, trans,
+-				DTA_RenderStyle, Style,
++				DTA_RenderStyle, Style.AsDWORD,
+ 				TAG_DONE);
+ 		}
+ 	}
+@@ -664,7 +664,7 @@
+ 				DTA_VirtualWidth, twod->GetWidth() / scale,
+ 				DTA_VirtualHeight, twod->GetHeight() / scale,
+ 				DTA_Alpha, trans,
+-				DTA_RenderStyle, Style,
++				DTA_RenderStyle, Style.AsDWORD,
+ 				DTA_KeepRatio, true,
+ 				TAG_DONE);
+ 		}
+@@ -678,7 +678,7 @@
+ 				DTA_ClipTop, ClipTop,
+ 				DTA_ClipBottom, ClipBot,
+ 				DTA_Alpha, trans,
+-				DTA_RenderStyle, Style,
++				DTA_RenderStyle, Style.AsDWORD,
+ 				TAG_DONE);
+ 		}
+ 	}
+@@ -850,7 +850,7 @@
+ 					DTA_KeepRatio, true,
+ 					DTA_TextLen, LineVisible,
+ 					DTA_Alpha, Alpha,
+-					DTA_RenderStyle, Style,
++					DTA_RenderStyle, Style.AsDWORD,
+ 					TAG_DONE);
+ 			}
+ 			else
+@@ -864,7 +864,7 @@
+ 					DTA_ClipBottom, ClipBot,
+ 					DTA_Alpha, Alpha,
+ 					DTA_TextLen, LineVisible,
+-					DTA_RenderStyle, Style,
++					DTA_RenderStyle, Style.AsDWORD,
+ 					TAG_DONE);
+ 			}
+ 		}
+--- a/src/intermission/intermission.cpp
++++ b/src/intermission/intermission.cpp
+@@ -773,7 +773,7 @@
+ 			DTA_FlipX, sprframe->Flip & 1,
+ 			DTA_DestHeightF, pic->GetDisplayHeight() * castscale.Y,
+ 			DTA_DestWidthF, pic->GetDisplayWidth() * castscale.X,
+-			DTA_RenderStyle, mDefaults->RenderStyle,
++			DTA_RenderStyle, mDefaults->RenderStyle.AsDWORD,
+ 			DTA_Alpha, mDefaults->Alpha,
+ 			DTA_TranslationIndex, casttranslation.index(),
+ 			TAG_DONE);
+--- a/src/rendering/swrenderer/things/r_playersprite.cpp
++++ b/src/rendering/swrenderer/things/r_playersprite.cpp
+@@ -477,7 +477,7 @@
+ 				DTA_ClipRight, viewwindowx + viewwidth,
+ 				DTA_ClipBottom, viewwindowy + viewheight,
+ 				DTA_Alpha, sprite.Alpha,
+-				DTA_RenderStyle, sprite.RenderStyle,
++				DTA_RenderStyle, sprite.RenderStyle.AsDWORD,
+ 				DTA_FillColor, sprite.FillColor,
+ 				DTA_SpecialColormap, sprite.special,
+ 				DTA_ColorOverlay, sprite.overlay.d,
+--- a/src/common/scripting/core/vmdisasm.cpp
++++ b/src/common/scripting/core/vmdisasm.cpp
+@@ -585,7 +585,7 @@
+ 	case MODE_KP:
+ 		if (func != NULL)
+ 		{
+-			return col+printf_wrapper(out, "%p", func->KonstA[arg]);
++			return col+printf_wrapper(out, "%p", func->KonstA[arg].v);
+ 		}
+ 		return col+printf_wrapper(out, "ka%d", arg);
+ 	case MODE_KV:

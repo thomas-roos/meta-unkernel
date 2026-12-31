@@ -1,0 +1,26 @@
+No check for 64-bit addresses in WebAssembly
+
+The authors of GZDoom support 64-bit builds only and ask not to build others, as these had
+faults in the picture. This build is a demonstration: report what is wrong with it to
+meta-unkernel, never to them.
+
+Upstream-Status: Inappropriate [not supported by GZDoom]
+---
+--- a/src/common/engine/i_interface.cpp
++++ b/src/common/engine/i_interface.cpp
+@@ -6,6 +6,7 @@
+ #include "gstrings.h"
+ #include "version.h"
+ 
++#ifndef __wasm32__
+ static_assert(sizeof(void*) == 8,
+ 	"Only LP64/LLP64 builds are officially supported. "
+ 	"Please do not attempt to build for other platforms; "
+@@ -13,6 +14,7 @@
+ 	"there are e.g. known visual artifacts "
+ 	"<https://forum.zdoom.org/viewtopic.php?f=7&t=75673> "
+ 	"that lead to a bad user experience.");
++#endif
+ 
+ // Some global engine variables taken out of the backend code.
+ FStartupScreen* StartWindow;

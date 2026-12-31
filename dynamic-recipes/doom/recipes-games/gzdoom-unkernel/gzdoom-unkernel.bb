@@ -12,6 +12,10 @@ do_install() {
     cat > ${D}${sysconfdir}/profile.d/gzdoom.sh <<'HINT'
 # GZDoom's default backend wants desktop GL 3.3; unkernel's GL gives GLES 3.0.
 # Without -iwad it first asks for the game in a picker (Enter starts Freedoom).
+# Without udev SDL finds neither the display's driver nor the input by itself.
+if [ ! -d /run/udev ]; then
+    export SDL_VIDEODRIVER=KMSDRM SDL_EVDEV_DEVICES=2:/dev/input/event0,1:/dev/input/event1
+fi
 alias gzdoom='gzdoom +vid_preferbackend 2 -iwad /usr/share/games/doom/freedoom1.wad'
 if [ -e /dev/dri/card0 ]; then
     echo "Run gzdoom to play Freedoom in GL at the display's resolution (arrows move, Ctrl fires, Space opens, Esc for the menu)."
